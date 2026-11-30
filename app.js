@@ -32,7 +32,7 @@ const state = {
   showMovementForm: false, showPersonForm: false, loanPersonChoice: "", contactPhones: {},
   collectionPersonId: null, collectionReturnView: "alertas", contactFrequency: {},
   calendarPersonId: null, calendarCycleId: null, calendarMonth: "", calendarWeek: "", collectionDate: null,
-  personFilter: "all", missedWeeks: {}, isDemo: false
+  personFilter: "all", missedWeeks: {}, isDemo: false, passwordRecovery: false
 };
 
 const DB_NAME = "mi-caja-offline-v1";
@@ -293,7 +293,7 @@ function resetData() {
   state.liquidity = null; state.expectedBalances = null; state.flow = [];
 }
 
-function renderLogin(message = "") {
+function renderLogin(message = "", emailValue = state.user?.email || "", messageType = "error") {
   appScreen.classList.add("hidden");
   authScreen.classList.remove("hidden");
   authScreen.innerHTML = `
@@ -307,16 +307,77 @@ function renderLogin(message = "") {
           <p class="text-sm font-semibold text-teal-700">Bienvenido</p>
           <h2 class="mt-1 text-2xl font-extrabold">Inicia sesión</h2>
           <p class="mt-2 text-sm leading-6 text-slate-500">Entra con tu correo y contraseña para ver la información de tu caja.</p>
-          ${message ? `<div class="mt-5 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-800" role="alert">${h(message)}</div>` : ""}
+          ${message ? `<div class="mt-5 rounded-xl px-4 py-3 text-sm ${messageType === "success" ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-800"}" role="${messageType === "success" ? "status" : "alert"}">${h(message)}</div>` : ""}
           <form id="login-form" class="mt-6 space-y-4">
-            <label class="field-label">Correo electrónico<input class="field" name="email" type="text" inputmode="email" autocomplete="username" required value="${h(state.user?.email || "")}" placeholder="tu@correo.com" /></label>
+            <label class="field-label">Correo electrónico<input class="field" name="email" type="text" inputmode="email" autocomplete="username" required value="${h(emailValue)}" placeholder="tu@correo.com" /></label>
             <label class="field-label">Contraseña<input class="field" name="password" type="password" autocomplete="current-password" required /></label>
             <button class="btn-primary w-full" type="submit">Entrar a Mi Caja</button>
           </form>
+          <button class="btn-quiet mt-3 w-full" type="button" data-action="request-password-reset">Olvidé mi contraseña</button>
           <p class="mt-5 text-center text-xs leading-5 text-slate-400">Solo las personas autorizadas pueden entrar. Tus datos se consultan con tu sesión personal.</p>
         </div>
       </section>
     </main>`;
+}
+
+function renderPasswordRecovery(message = "") {
+  appScreen.classList.add("hidden");
+  authScreen.classList.remove("hidden");
+  authScreen.innerHTML = `
+    <main class="safe-top safe-bottom flex min-h-screen items-center justify-center px-4 py-10">
+      <section class="w-full max-w-md">
+        <div class="mb-8 flex items-center gap-3"><img src="./icon.svg" class="h-12 w-12 rounded-2xl" alt="" /><div><h1 class="text-2xl font-extrabold text-ink">Mi Caja</h1></div></div>
+        <div class="card p-6 sm:p-8">
+          <p class="text-sm font-semibold text-teal-700">Recuperación segura</p>
+          <h2 class="mt-1 text-2xl font-extrabold">Crea una contraseña nueva</h2>
+          <p class="mt-2 text-sm leading-6 text-slate-500">Elige una contraseña de al menos 10 caracteres y confírmala para volver a entrar.</p>
+          ${message ? `<div class="mt-5 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-800" role="alert">${h(message)}</div>` : ""}
+          <form id="password-recovery-form" class="mt-6 space-y-4">
+            <label class="field-label">Nueva contraseña<input class="field" name="password" type="password" autocomplete="new-password" minlength="10" required placeholder="Al menos 10 caracteres" /></label>
+            <label class="field-label">Repite la contraseña nueva<input class="field" name="confirm" type="password" autocomplete="new-password" minlength="10" required /></label>
+            <button class="btn-primary w-full" type="submit">Guardar contraseña</button>
+          </form>
+        </div>
+      </section>
+    </main>`;
+}
+
+async function requestPasswordReset() {
+  const email = String(authScreen.querySelector('[name="email"]')?.value || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    renderLogin("Escribe primero el correo de tu cuenta para enviarte un enlace de recuperación.", email);
+    return;
+  }
+  const button = authScreen.querySelector('[data-action="request-password-reset"]');
+  if (button) { button.disabled = true; button.textContent = "Enviando…"; }
+  try {
+    const redirectTo = `${window.location.origin}${window.location.pathname}`;
+    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo });
+    if (error) {
+      renderLogin(friendlyError(error), email);
+      return;
+    }
+    renderLogin("Si el correo corresponde a una cuenta, enviaremos un enlace. Revisa también la carpeta de correo no deseado.", email, "success");
+  } catch (error) {
+    renderLogin(friendlyError(error), email);
+  }
+}
+
+async function submitPasswordRecovery(form) {
+  const data = new FormData(form);
+  const password = String(data.get("password") || "");
+  const confirm = String(data.get("confirm") || "");
+  if (password.length < 10) { renderPasswordRecovery("La contraseña debe tener al menos 10 caracteres."); return; }
+  if (password !== confirm) { renderPasswordRecovery("Las contraseñas no coinciden."); return; }
+  const button = form.querySelector('button[type="submit"]');
+  if (button) { button.disabled = true; button.textContent = "Guardando…"; }
+  const metadata = state.user?.user_metadata || {};
+  const { data: result, error } = await supabase.auth.updateUser({ password, data: { ...metadata, must_change_password: false } });
+  if (error) { renderPasswordRecovery(friendlyError(error)); return; }
+  state.passwordRecovery = false;
+  state.user = result.user;
+  state.session = { ...state.session, user: result.user };
+  await startSession(state.session);
 }
 
 function seedDemoData() {
@@ -1180,6 +1241,15 @@ async function startSession(session) {
   state.isDemo = false;
   state.session = session || null;
   state.user = session?.user || null;
+  if (state.passwordRecovery) {
+    if (!session?.user) {
+      state.passwordRecovery = false;
+      renderLogin("El enlace de recuperación ya no es válido. Solicita uno nuevo.");
+      return;
+    }
+    renderPasswordRecovery();
+    return;
+  }
   if (!session?.user) {
     state.view = "inicio"; state.menuOpen = false; state.showMovementForm = false; state.selectedPersonId = null; state.statementPersonId = null;
     resetData(); state.pending = []; state.selectedCycleId = null;
@@ -1669,6 +1739,7 @@ function handleClick(event) {
   if (!button) return;
   const action = button.dataset.action;
   if (action === "toggle-menu") { state.menuOpen = !state.menuOpen; renderShell(); return; }
+  if (action === "request-password-reset") { requestPasswordReset(); return; }
   if (action === "reset-demo") { resetDemoData(); return; }
   if (action === "close-menu") { state.menuOpen = false; renderShell(); return; }
   if (action === "navigate") { state.view = button.dataset.view || "inicio"; state.menuOpen = false; if (state.view === "movimientos") state.statementPersonId = null; else state.showMovementForm = false; renderShell(); if (state.view === "temporadas" && isOnline()) refreshData(); return; }
@@ -1744,6 +1815,7 @@ async function handleSubmit(event) {
   try {
     if (form.id === "login-form") await submitLogin(form);
     else if (form.id === "password-form") await submitPasswordChange(form);
+    else if (form.id === "password-recovery-form") await submitPasswordRecovery(form);
     else if (form.id === "profile-password-form") await changeProfilePassword(form);
     else if (form.id === "movement-form") await saveMovement(form);
     else if (form.id === "person-form") await createPerson(form);
@@ -1822,7 +1894,14 @@ window.addEventListener("pageshow", () => verifyAccessOnReturn());
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") verifyAccessOnReturn(); });
 window.addEventListener("storage", () => { if (state.user) refreshPending(); });
 
-supabase.auth.onAuthStateChange((_event, session) => {
+supabase.auth.onAuthStateChange((event, session) => {
+  if (event === "PASSWORD_RECOVERY") {
+    state.passwordRecovery = true;
+    state.session = session;
+    state.user = session?.user || null;
+    renderPasswordRecovery();
+    return;
+  }
   if (state.isDemo || enteringDemo) return;
   queueMicrotask(() => {
     if (session?.user?.user_metadata?.must_change_password === true || session?.user?.id !== state.user?.id || !session) startSession(session);

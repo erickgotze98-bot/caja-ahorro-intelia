@@ -5,6 +5,7 @@ Aplicación web privada para administrar ahorros y préstamos. Usa HTML, JavaScr
 ## Funciones
 
 - Inicio de sesión con Supabase Auth. Si el perfil exige cambio de contraseña, se bloquea la app hasta validar la contraseña actual y guardar una nueva.
+- Recuperación de acceso por correo desde la pantalla de inicio; el enlace abre un formulario para crear una contraseña nueva sin conocer la anterior.
 - Modo de simulación local desde el mismo formulario; no consulta ni escribe datos reales de Supabase.
 - Resumen financiero, movimientos por mes, pendientes de cobro, préstamos activos y contactos.
 - Calendario por caja y mes, con semanas marcadas por ahorros o pagos, detalle semanal, acceso rápido a registros y salto por semana `#S…`.
