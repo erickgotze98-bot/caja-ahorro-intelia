@@ -9,6 +9,11 @@ function storedPasswordRecovery() {
   try { return sessionStorage.getItem(PASSWORD_RECOVERY_KEY) === "true"; }
   catch { return false; }
 }
+function hasPasswordRecoveryMarker() {
+  const query = new URLSearchParams(window.location.search);
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  return [query, hash].some((params) => String(params.get("type") || "").toLowerCase() === "recovery");
+}
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
 });
@@ -37,7 +42,7 @@ const state = {
   showMovementForm: false, showPersonForm: false, loanPersonChoice: "", contactPhones: {},
   collectionPersonId: null, collectionReturnView: "alertas", contactFrequency: {},
   calendarPersonId: null, calendarCycleId: null, calendarMonth: "", calendarWeek: "", collectionDate: null,
-  personFilter: "all", missedWeeks: {}, isDemo: false, passwordRecovery: storedPasswordRecovery()
+  personFilter: "all", missedWeeks: {}, isDemo: false, passwordRecovery: storedPasswordRecovery() || hasPasswordRecoveryMarker()
 };
 
 function setPasswordRecovery(active) {
@@ -125,6 +130,8 @@ function isDefinitiveServerRejection(error) {
 function friendlyError(error) {
   const message = String(error?.message || error || "");
   const lower = message.toLowerCase();
+  if (lower.includes("email rate limit") || lower.includes("over_email_send_rate_limit") || lower.includes("too many requests")) return "Se alcanzó el límite temporal de correos. Espera un poco y vuelve a solicitar un solo enlace.";
+  if (lower.includes("otp_expired") || lower.includes("token has expired") || lower.includes("expired token")) return "El enlace venció o ya se usó. Solicita uno nuevo desde esta pantalla.";
   if (lower.includes("p_id ya fue usado")) return "Este folio ya se usó con otros datos. El movimiento original se conserva para evitar duplicarlo.";
   if (lower.includes("no autenticado") || lower.includes("jwt expired")) return "Tu sesión terminó. Vuelve a entrar para continuar.";
   if (lower.includes("debe ser sabado") || lower.includes("debe ser sábado")) return "Elige un sábado para la fecha del movimiento.";
@@ -326,7 +333,8 @@ function renderLogin(message = "", emailValue = state.user?.email || "", message
             <label class="field-label">Contraseña<input class="field" name="password" type="password" autocomplete="current-password" required /></label>
             <button class="btn-primary w-full" type="submit">Entrar a Mi Caja</button>
           </form>
-          <button class="btn-quiet mt-3 w-full" type="button" data-action="request-password-reset">Olvidé mi contraseña</button>
+          <p class="mt-4 text-center text-xs leading-5 text-slate-500">Escribe arriba el correo de tu cuenta y te enviaremos un enlace para crear una contraseña nueva.</p>
+          <button class="btn-quiet mt-2 w-full" type="button" data-action="request-password-reset">Enviar enlace para cambiar contraseña</button>
           <p class="mt-5 text-center text-xs leading-5 text-slate-400">Solo las personas autorizadas pueden entrar. Tus datos se consultan con tu sesión personal.</p>
         </div>
       </section>
@@ -358,11 +366,12 @@ function renderPasswordRecovery(message = "") {
 async function requestPasswordReset() {
   const email = String(authScreen.querySelector('[name="email"]')?.value || "").trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    renderLogin("Escribe primero el correo de tu cuenta para enviarte un enlace de recuperación.", email);
+    renderLogin("Escribe el correo de tu cuenta en el campo de arriba y vuelve a tocar “Enviar enlace”.", email);
+    requestAnimationFrame(() => authScreen.querySelector('[name="email"]')?.focus());
     return;
   }
   const button = authScreen.querySelector('[data-action="request-password-reset"]');
-  if (button) { button.disabled = true; button.textContent = "Enviando…"; }
+  if (button) { button.disabled = true; button.textContent = "Enviando enlace…"; }
   try {
     const redirectTo = `${window.location.origin}${window.location.pathname}`;
     const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo });
