@@ -333,9 +333,30 @@ function renderLogin(message = "", emailValue = state.user?.email || "", message
             <label class="field-label">Contraseña<input class="field" name="password" type="password" autocomplete="current-password" required /></label>
             <button class="btn-primary w-full" type="submit">Entrar a Mi Caja</button>
           </form>
-          <p class="mt-4 text-center text-xs leading-5 text-slate-500">Escribe arriba el correo de tu cuenta y te enviaremos un enlace para crear una contraseña nueva.</p>
-          <button class="btn-quiet mt-2 w-full" type="button" data-action="request-password-reset">Olvidé mi contraseña</button>
+          <button class="btn-quiet mt-3 w-full" type="button" data-action="request-password-reset">Olvidé mi contraseña</button>
           <p class="mt-5 text-center text-xs leading-5 text-slate-400">Solo las personas autorizadas pueden entrar. Tus datos se consultan con tu sesión personal.</p>
+        </div>
+      </section>
+    </main>`;
+}
+
+function renderPasswordResetRequest(message = "", emailValue = "", messageType = "error") {
+  appScreen.classList.add("hidden");
+  authScreen.classList.remove("hidden");
+  authScreen.innerHTML = `
+    <main class="safe-top safe-bottom flex min-h-screen items-center justify-center px-4 py-10">
+      <section class="w-full max-w-md">
+        <div class="mb-8 flex items-center gap-3"><img src="./icon.svg" class="h-12 w-12 rounded-2xl" alt="" /><div><h1 class="text-2xl font-extrabold text-ink">Mi Caja</h1></div></div>
+        <div class="card p-6 sm:p-8">
+          <p class="text-sm font-semibold text-teal-700">Recuperar acceso</p>
+          <h2 class="mt-1 text-2xl font-extrabold">Olvidé mi contraseña</h2>
+          <p class="mt-2 text-sm leading-6 text-slate-500">Escribe el correo de tu cuenta. Te enviaremos un enlace para crear una contraseña nueva.</p>
+          ${message ? `<div class="mt-5 rounded-xl px-4 py-3 text-sm ${messageType === "success" ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-800"}" role="${messageType === "success" ? "status" : "alert"}">${h(message)}</div>` : ""}
+          <form id="password-reset-request-form" class="mt-6 space-y-4">
+            <label class="field-label">Correo electrónico<input class="field" name="email" type="email" inputmode="email" autocomplete="email" required value="${h(emailValue)}" placeholder="tu@correo.com" /></label>
+            <button class="btn-primary w-full" type="submit">Enviar enlace</button>
+          </form>
+          <button class="btn-quiet mt-3 w-full" type="button" data-action="back-to-login">Volver al inicio de sesión</button>
         </div>
       </section>
     </main>`;
@@ -363,25 +384,23 @@ function renderPasswordRecovery(message = "") {
     </main>`;
 }
 
-async function requestPasswordReset() {
-  const email = String(authScreen.querySelector('[name="email"]')?.value || "").trim();
+async function requestPasswordReset(emailValue) {
+  const email = String(emailValue || "").trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    renderLogin("Escribe el correo de tu cuenta en el campo de arriba y vuelve a tocar “Enviar enlace”.", email);
+    renderPasswordResetRequest("Escribe un correo válido para enviarte el enlace.", email);
     requestAnimationFrame(() => authScreen.querySelector('[name="email"]')?.focus());
     return;
   }
-  const button = authScreen.querySelector('[data-action="request-password-reset"]');
-  if (button) { button.disabled = true; button.textContent = "Enviando enlace…"; }
   try {
     const redirectTo = `${window.location.origin}${window.location.pathname}`;
     const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo });
     if (error) {
-      renderLogin(friendlyError(error), email);
+      renderPasswordResetRequest(friendlyError(error), email);
       return;
     }
-    renderLogin("Si el correo corresponde a una cuenta, enviaremos un enlace. Revisa también la carpeta de correo no deseado.", email, "success");
+    renderPasswordResetRequest("Si el correo corresponde a una cuenta, enviaremos un enlace. Revisa también el correo no deseado.", email, "success");
   } catch (error) {
-    renderLogin(friendlyError(error), email);
+    renderPasswordResetRequest(friendlyError(error), email);
   }
 }
 
@@ -1762,7 +1781,17 @@ function handleClick(event) {
   if (!button) return;
   const action = button.dataset.action;
   if (action === "toggle-menu") { state.menuOpen = !state.menuOpen; renderShell(); return; }
-  if (action === "request-password-reset") { requestPasswordReset(); return; }
+  if (action === "request-password-reset") {
+    const email = String(authScreen.querySelector('[name="email"]')?.value || "").trim();
+    renderPasswordResetRequest("", email);
+    requestAnimationFrame(() => authScreen.querySelector('[name="email"]')?.focus());
+    return;
+  }
+  if (action === "back-to-login") {
+    const email = String(authScreen.querySelector('[name="email"]')?.value || "").trim();
+    renderLogin("", email);
+    return;
+  }
   if (action === "reset-demo") { resetDemoData(); return; }
   if (action === "close-menu") { state.menuOpen = false; renderShell(); return; }
   if (action === "navigate") { state.view = button.dataset.view || "inicio"; state.menuOpen = false; if (state.view === "movimientos") state.statementPersonId = null; else state.showMovementForm = false; renderShell(); if (state.view === "temporadas" && isOnline()) refreshData(); return; }
@@ -1829,14 +1858,15 @@ async function handleSubmit(event) {
   if (!(form instanceof HTMLFormElement)) return;
   event.preventDefault();
   if (form.dataset.busy === "true") return;
-  if (state.syncing && !["login-form", "password-form", "profile-password-form"].includes(form.id)) { toast("Espera a que termine la sincronización antes de guardar otra cosa.", "info"); return; }
+  if (state.syncing && !["login-form", "password-form", "profile-password-form", "password-reset-request-form"].includes(form.id)) { toast("Espera a que termine la sincronización antes de guardar otra cosa.", "info"); return; }
   form.dataset.busy = "true";
   const button = form.querySelector("button[type=submit]");
   const oldLabel = button?.textContent || "Guardar";
-  const busyLabel = form.id === "login-form" ? "Entrando…" : form.id === "loan-form" ? "Confirmando préstamo…" : form.id === "final-reconcile-form" ? "Entregando temporada…" : "Guardando…";
+  const busyLabel = form.id === "login-form" ? "Entrando…" : form.id === "password-reset-request-form" ? "Enviando enlace…" : form.id === "loan-form" ? "Confirmando préstamo…" : form.id === "final-reconcile-form" ? "Entregando temporada…" : "Guardando…";
   if (button) { button.disabled = true; button.textContent = busyLabel; }
   try {
     if (form.id === "login-form") await submitLogin(form);
+    else if (form.id === "password-reset-request-form") await requestPasswordReset(new FormData(form).get("email"));
     else if (form.id === "password-form") await submitPasswordChange(form);
     else if (form.id === "password-recovery-form") await submitPasswordRecovery(form);
     else if (form.id === "profile-password-form") await changeProfilePassword(form);
