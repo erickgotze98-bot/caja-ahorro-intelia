@@ -1910,7 +1910,7 @@ supabase.auth.onAuthStateChange((event, session) => {
 });
 
 async function verifyAccessOnReturn() {
-  if (!state.user || state.isDemo || document.visibilityState === "hidden" || verifyingAccess) return;
+  if (!state.user || state.isDemo || state.passwordRecovery || document.visibilityState === "hidden" || verifyingAccess) return;
   if (state.user.user_metadata?.must_change_password === true) { renderPasswordChange(); return; }
   verifyingAccess = true;
   appScreen.classList.add("hidden");
