@@ -1,0 +1,98 @@
+BEGIN;
+
+ALTER TABLE public.socios_y_clientes
+  ADD COLUMN IF NOT EXISTS p_id uuid;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_socios_owner_pid
+  ON public.socios_y_clientes (owner_id, p_id);
+
+COMMENT ON COLUMN public.socios_y_clientes.p_id IS
+  'Clave idempotente de la solicitud que creó el contacto; NULL para registros anteriores a esta migración.';
+
+CREATE OR REPLACE FUNCTION public.crear_socio_cliente(
+  p_nombre text,
+  p_tipo text,
+  p_limite_credito numeric,
+  p_id uuid
+)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_owner uuid := auth.uid();
+  v_nombre text := pg_catalog.btrim(pg_catalog.regexp_replace(COALESCE(p_nombre, ''), '\s+', ' ', 'g'));
+  v_limite numeric(12,2);
+  v_id uuid;
+  v_existente public.socios_y_clientes%ROWTYPE;
+BEGIN
+  IF v_owner IS NULL THEN
+    RAISE EXCEPTION 'No autenticado.';
+  END IF;
+  IF p_id IS NULL THEN
+    RAISE EXCEPTION 'La solicitud de alta necesita un folio.';
+  END IF;
+  IF v_nombre = '' OR pg_catalog.length(v_nombre) > 200 THEN
+    RAISE EXCEPTION 'Escribe un nombre de hasta 200 caracteres.';
+  END IF;
+  IF p_tipo IS NULL OR p_tipo NOT IN ('socio', 'externo') THEN
+    RAISE EXCEPTION 'El tipo de contacto no es válido.';
+  END IF;
+  IF p_limite_credito IS NULL OR p_limite_credito < 0
+     OR p_limite_credito <> pg_catalog.round(p_limite_credito, 2)
+     OR p_limite_credito > 9999999999.99 THEN
+    RAISE EXCEPTION 'El límite de crédito debe ser cero o mayor y tener hasta dos decimales.';
+  END IF;
+  v_limite := p_limite_credito::numeric(12,2);
+
+  SELECT s.* INTO v_existente
+    FROM public.socios_y_clientes AS s
+   WHERE s.owner_id = v_owner AND s.p_id = p_id
+   FOR UPDATE;
+  IF FOUND THEN
+    IF v_existente.nombre IS DISTINCT FROM v_nombre
+       OR v_existente.tipo IS DISTINCT FROM p_tipo
+       OR v_existente.limite_credito IS DISTINCT FROM v_limite THEN
+      RAISE EXCEPTION 'El folio de alta ya se usó con otros datos.';
+    END IF;
+    RETURN v_existente.id;
+  END IF;
+
+  INSERT INTO public.socios_y_clientes (owner_id, nombre, tipo, limite_credito, p_id)
+  VALUES (v_owner, v_nombre, p_tipo, v_limite, p_id)
+  ON CONFLICT (owner_id, p_id) DO NOTHING
+  RETURNING id INTO v_id;
+
+  IF v_id IS NOT NULL THEN
+    RETURN v_id;
+  END IF;
+
+  SELECT s.* INTO v_existente
+    FROM public.socios_y_clientes AS s
+   WHERE s.owner_id = v_owner AND s.p_id = p_id
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'No se pudo confirmar el alta. Intenta de nuevo con el mismo folio.';
+  END IF;
+  IF v_existente.nombre IS DISTINCT FROM v_nombre
+     OR v_existente.tipo IS DISTINCT FROM p_tipo
+     OR v_existente.limite_credito IS DISTINCT FROM v_limite THEN
+    RAISE EXCEPTION 'El folio de alta ya se usó con otros datos.';
+  END IF;
+  RETURN v_existente.id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.crear_socio_cliente(text, text, numeric, uuid)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crear_socio_cliente(text, text, numeric, uuid)
+  TO authenticated;
+
+-- La lectura continúa protegida por RLS; la creación solo se permite por RPC.
+REVOKE INSERT, UPDATE ON public.socios_y_clientes FROM PUBLIC, anon, authenticated;
+DROP POLICY IF EXISTS owner_insert_socios ON public.socios_y_clientes;
+DROP POLICY IF EXISTS owner_update_socios ON public.socios_y_clientes;
+
+NOTIFY pgrst, 'reload schema';
+COMMIT;

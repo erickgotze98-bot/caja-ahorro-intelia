@@ -17,9 +17,9 @@ Aplicación web privada para administrar ahorros y préstamos. Usa HTML, JavaScr
 
 ## Supabase y seguridad
 
-La app usa la Project URL y la llave publicable proporcionadas para Mi Caja. La llave publicable está pensada para clientes web. Nunca añadas la `service_role` key ni contraseñas al repositorio o al navegador. Los movimientos financieros usan funciones RPC con `p_id` y políticas RLS. El alta de contactos actualmente usa `INSERT` con RLS, porque el esquema permite esa operación y todavía no ofrece una RPC idempotente para crear contactos; esa excepción puede duplicar un contacto si la respuesta se pierde y debe reemplazarse por una RPC con llave de idempotencia para cumplir el diseño de escritura exclusiva por RPC.
+La app usa la Project URL y la llave publicable proporcionadas para Mi Caja. La llave publicable está pensada para clientes web. Nunca añadas la `service_role` key ni contraseñas al repositorio o al navegador. Los cambios de datos se realizan por funciones RPC protegidas por RLS y con `p_id`; el cliente conserva el folio del alta de contactos en IndexedDB para reutilizarlo si la respuesta de red se pierde.
 
-Aplica las migraciones del repositorio en orden, incluidas `20261121190000_interest_every_15_days.sql` y `20261121200000_guard_loan_annulment_order.sql`, antes de usar los nuevos cálculos. La primera se detiene si detecta préstamos previos sin conciliación; revisa las cuentas existentes antes de reintentarla. En la base consultada para este cambio no había préstamos registrados.
+Aplica las migraciones del repositorio en orden, incluidas `20261121190000_interest_every_15_days.sql`, `20261121200000_guard_loan_annulment_order.sql` y `20261129210000_contact_creation_rpc.sql`, antes de usar los nuevos cálculos y el alta de contactos por RPC. La primera se detiene si detecta préstamos previos sin conciliación; revisa las cuentas existentes antes de reintentarla. En la base consultada para este cambio no había préstamos registrados.
 
 ## Desarrollo local
 

@@ -54,7 +54,7 @@ function setPasswordRecovery(active) {
 }
 
 const DB_NAME = "mi-caja-offline-v1";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 let dbPromise;
 let refreshPromise;
 let refreshPromiseOwner = null;
@@ -62,6 +62,7 @@ let sessionTransition = 0;
 let cancellingTransaction = false;
 let verifyingAccess = false;
 let enteringDemo = false;
+const contactCreatePromises = new Map();
 
 function h(value = "") {
   return String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[char]);
@@ -136,6 +137,11 @@ function isDefinitiveServerRejection(error) {
 function friendlyError(error) {
   const message = String(error?.message || error || "");
   const lower = message.toLowerCase();
+  if (lower.includes("crear_socio_cliente") || lower.includes("alta de contactos por rpc")) return "Falta activar en Supabase el alta segura de contactos. Aplica la migración nueva y vuelve a intentarlo.";
+  if (lower.includes("folio de alta ya se usó")) return "Este intento ya se guardó con otros datos. Revisa Contactos y empieza un alta nueva con la información correcta.";
+  if (lower.includes("la solicitud de alta necesita un folio")) return "No pudimos conservar el folio de este alta. Actualiza la página y vuelve a intentar.";
+  if (lower.includes("nombre de hasta 200 caracteres")) return "Escribe un nombre de hasta 200 caracteres.";
+  if (lower.includes("límite de crédito debe ser cero o mayor")) return "El límite de crédito debe ser cero o mayor y tener máximo dos decimales.";
   if (lower.includes("email rate limit") || lower.includes("over_email_send_rate_limit") || lower.includes("too many requests")) return "Se alcanzó el límite temporal de correos. Espera un poco y vuelve a solicitar un solo enlace.";
   if (lower.includes("otp_expired") || lower.includes("token has expired") || lower.includes("expired token")) return "El enlace venció o ya se usó. Solicita uno nuevo desde esta pantalla.";
   if (lower.includes("p_id ya fue usado")) return "Este folio ya se usó con otros datos. El movimiento original se conserva para evitar duplicarlo.";
@@ -183,6 +189,7 @@ function db() {
         }
         if (!database.objectStoreNames.contains("cache")) database.createObjectStore("cache", { keyPath: "key" });
         if (!database.objectStoreNames.contains("contact_phones")) database.createObjectStore("contact_phones", { keyPath: "key" });
+        if (!database.objectStoreNames.contains("contact_attempts")) database.createObjectStore("contact_attempts", { keyPath: "key" });
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error || new Error("No se pudo abrir el almacenamiento local."));
@@ -197,6 +204,20 @@ async function storeGetAll(storeName) {
     const request = database.transaction(storeName, "readonly").objectStore(storeName).getAll();
     request.onsuccess = () => resolve(request.result || []);
     request.onerror = () => reject(request.error);
+  });
+}
+
+async function storeGet(storeName, key) {
+  const database = await db();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(storeName, "readonly");
+    const request = transaction.objectStore(storeName).get(key);
+    let result;
+    request.onsuccess = () => { result = request.result; };
+    request.onerror = () => reject(request.error || new Error("No se pudo leer la información guardada en este teléfono."));
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = () => reject(transaction.error || new Error("No se pudo leer la información guardada en este teléfono."));
+    transaction.onabort = () => reject(transaction.error || new Error("No se pudo completar la lectura en este teléfono."));
   });
 }
 
@@ -240,6 +261,56 @@ async function storeDelete(storeName, key) {
     transaction.onerror = () => fail(transaction.error || new Error("No se pudo quitar la información de este teléfono."));
     transaction.onabort = () => fail(transaction.error || new Error("No se pudo completar el cambio en este teléfono."));
   });
+}
+
+async function contactAttemptKey(userId, name, type, limit) {
+  if (!window.crypto?.subtle || typeof TextEncoder === "undefined") throw new Error("Este navegador no permite conservar el folio del alta. Actualiza el navegador e intenta de nuevo.");
+  const source = JSON.stringify([userId, type, normalizedPersonName(name), Number(limit).toFixed(2)]);
+  const digest = new Uint8Array(await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)));
+  const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${userId}:${hash}`;
+}
+
+async function clearContactAttempt(userId, name, type, limit) {
+  try { await storeDelete("contact_attempts", await contactAttemptKey(userId, name, type, limit)); } catch {}
+}
+
+async function createContactViaRpc({ name, type, limit }) {
+  const userId = state.user?.id;
+  if (!userId) throw new Error("No autenticado.");
+  const cleanName = String(name || "").trim().replace(/\s+/g, " ");
+  const cleanLimit = Number(Number(limit).toFixed(2));
+  const key = await contactAttemptKey(userId, cleanName, type, cleanLimit);
+  if (contactCreatePromises.has(key)) return contactCreatePromises.get(key);
+
+  const task = (async () => {
+    let attempt = await storeGet("contact_attempts", key);
+    if (attempt && (attempt.owner_id !== userId || attempt.name !== cleanName || attempt.type !== type || attempt.limit !== cleanLimit)) {
+      throw new Error("No se pudo confirmar un alta anterior. Revisa la conexión y vuelve a intentar.");
+    }
+    if (!attempt) {
+      attempt = { key, owner_id: userId, name: cleanName, type, limit: cleanLimit, p_id: window.crypto.randomUUID(), created_at: new Date().toISOString() };
+      await storePut("contact_attempts", attempt);
+    }
+
+    const { data: id, error } = await supabase.rpc("crear_socio_cliente", {
+      p_nombre: cleanName, p_tipo: type, p_limite_credito: cleanLimit, p_id: attempt.p_id
+    });
+    if (error) throw error;
+    if (typeof id !== "string" || !id) throw new Error("Supabase no confirmó el alta del contacto. Intenta de nuevo con el mismo folio.");
+
+    const { data: person, error: readError } = await supabase.from("socios_y_clientes")
+      .select("id,owner_id,nombre,tipo,estatus,limite_credito,creado_at")
+      .eq("id", id).single();
+    if (readError) throw readError;
+    if (!person || person.owner_id !== userId) throw new Error("No pudimos confirmar el contacto en tu cuenta. Actualiza la lista antes de repetir el alta.");
+    await clearContactAttempt(userId, cleanName, type, cleanLimit);
+    return person;
+  })();
+
+  contactCreatePromises.set(key, task);
+  try { return await task; }
+  finally { if (contactCreatePromises.get(key) === task) contactCreatePromises.delete(key); }
 }
 
 function cacheKey(name, userId = state.user?.id) { return `${userId || "signed-out"}:${name}`; }
@@ -1697,15 +1768,18 @@ async function createPerson(form) {
     toast("Socio agregado solo a los datos de prueba.", "success"); form.reset(); state.showPersonForm = false; renderShell(); return;
   }
   if (!isOnline()) { toast("Conéctate para guardar una persona.", "error"); return; }
-  const { data: person, error } = await supabase.from("socios_y_clientes").insert({ nombre: name, tipo: "socio", limite_credito: 0 }).select().single();
-  if (error) {
+  let person;
+  try { person = await createContactViaRpc({ name, type: "socio", limit: 0 }); }
+  catch (error) {
     if (isNetworkError(error)) {
       await refreshData();
-      if (state.people.some((row) => normalizedPersonName(row.nombre) === normalizedPersonName(name))) {
-        toast("La respuesta se interrumpió, pero el contacto ya aparece en la lista. No lo agregues otra vez.", "info");
+      const found = state.people.find((row) => row.tipo === "socio" && normalizedPersonName(row.nombre) === normalizedPersonName(name));
+      if (found) {
+        await clearContactAttempt(state.user.id, name, "socio", 0);
+        toast("El contacto ya aparece en la lista. No hace falta volver a guardarlo.", "info");
         return;
       }
-      toast("No se confirmó el alta. Revisa Contactos cuando vuelva la conexión antes de intentarlo otra vez, para evitar duplicados.", "error");
+      toast("No se confirmó el alta. Tu teléfono conservó el mismo folio; revisa la conexión y vuelve a intentar.", "error");
       return;
     }
     toast(friendlyError(error), "error");
@@ -1755,14 +1829,16 @@ async function createLoan(form) {
         person = { id: crypto.randomUUID(), owner_id: state.user.id, nombre: newName, tipo: "externo", estatus: "activo", limite_credito: Number(capital.toFixed(2)) };
         state.people.push(person);
       } else {
-        const { data: created, error } = await supabase.from("socios_y_clientes").insert({ nombre: newName, tipo: "externo", limite_credito: Number(capital.toFixed(2)) }).select().single();
-        if (error) {
-          await refreshData();
-          person = state.people.find((row) => row.tipo === "externo" && normalizedPersonName(row.nombre) === normalizedPersonName(newName)) || null;
-          if (!person) { toast(friendlyError(error), "error"); return; }
-        } else {
-          person = created;
+        try {
+          person = await createContactViaRpc({ name: newName, type: "externo", limit: capital });
           state.people = [person, ...state.people.filter((row) => row.id !== person.id)].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+        } catch (error) {
+          if (isNetworkError(error)) {
+            await refreshData();
+            person = state.people.find((row) => row.tipo === "externo" && normalizedPersonName(row.nombre) === normalizedPersonName(newName)) || null;
+            if (person) await clearContactAttempt(state.user.id, newName, "externo", capital);
+          }
+          if (!person) { toast(friendlyError(error), "error"); return; }
         }
       }
     }
