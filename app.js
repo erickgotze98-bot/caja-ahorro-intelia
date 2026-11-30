@@ -207,17 +207,25 @@ async function storeGetAll(storeName) {
   });
 }
 
-async function storeGet(storeName, key) {
+async function storeGetOrAdd(storeName, value) {
   const database = await db();
   return new Promise((resolve, reject) => {
-    const transaction = database.transaction(storeName, "readonly");
-    const request = transaction.objectStore(storeName).get(key);
+    const transaction = database.transaction(storeName, "readwrite");
+    const store = transaction.objectStore(storeName);
+    const request = store.get(value.key);
     let result;
-    request.onsuccess = () => { result = request.result; };
-    request.onerror = () => reject(request.error || new Error("No se pudo leer la información guardada en este teléfono."));
-    transaction.oncomplete = () => resolve(result);
-    transaction.onerror = () => reject(transaction.error || new Error("No se pudo leer la información guardada en este teléfono."));
-    transaction.onabort = () => reject(transaction.error || new Error("No se pudo completar la lectura en este teléfono."));
+    let settled = false;
+    const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+    request.onsuccess = () => {
+      if (request.result) { result = request.result; return; }
+      const addRequest = store.add(value);
+      addRequest.onsuccess = () => { result = value; };
+      addRequest.onerror = () => fail(addRequest.error || new Error("No se pudo guardar el folio del alta en este teléfono."));
+    };
+    request.onerror = () => fail(request.error || new Error("No se pudo revisar el folio guardado en este teléfono."));
+    transaction.oncomplete = () => { if (!settled) { settled = true; resolve(result); } };
+    transaction.onerror = () => fail(transaction.error || new Error("No se pudo guardar el folio del alta en este teléfono."));
+    transaction.onabort = () => fail(transaction.error || new Error("No se pudo completar el guardado del folio en este teléfono."));
   });
 }
 
@@ -265,7 +273,7 @@ async function storeDelete(storeName, key) {
 
 async function contactAttemptKey(userId, name, type, limit) {
   if (!window.crypto?.subtle || typeof TextEncoder === "undefined") throw new Error("Este navegador no permite conservar el folio del alta. Actualiza el navegador e intenta de nuevo.");
-  const source = JSON.stringify([userId, type, normalizedPersonName(name), Number(limit).toFixed(2)]);
+  const source = JSON.stringify([userId, type, String(name || "").trim().replace(/\s+/g, " "), Number(limit).toFixed(2)]);
   const digest = new Uint8Array(await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)));
   const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${userId}:${hash}`;
@@ -284,13 +292,12 @@ async function createContactViaRpc({ name, type, limit }) {
   if (contactCreatePromises.has(key)) return contactCreatePromises.get(key);
 
   const task = (async () => {
-    let attempt = await storeGet("contact_attempts", key);
+    let attempt = await storeGetOrAdd("contact_attempts", {
+      key, owner_id: userId, name: cleanName, type, limit: cleanLimit,
+      p_id: window.crypto.randomUUID(), created_at: new Date().toISOString()
+    });
     if (attempt && (attempt.owner_id !== userId || attempt.name !== cleanName || attempt.type !== type || attempt.limit !== cleanLimit)) {
       throw new Error("No se pudo confirmar un alta anterior. Revisa la conexión y vuelve a intentar.");
-    }
-    if (!attempt) {
-      attempt = { key, owner_id: userId, name: cleanName, type, limit: cleanLimit, p_id: window.crypto.randomUUID(), created_at: new Date().toISOString() };
-      await storePut("contact_attempts", attempt);
     }
 
     const { data: id, error } = await supabase.rpc("crear_socio_cliente", {
