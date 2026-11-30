@@ -334,7 +334,7 @@ function renderLogin(message = "", emailValue = state.user?.email || "", message
             <button class="btn-primary w-full" type="submit">Entrar a Mi Caja</button>
           </form>
           <p class="mt-4 text-center text-xs leading-5 text-slate-500">Escribe arriba el correo de tu cuenta y te enviaremos un enlace para crear una contraseña nueva.</p>
-          <button class="btn-quiet mt-2 w-full" type="button" data-action="request-password-reset">Enviar enlace para cambiar contraseña</button>
+          <button class="btn-quiet mt-2 w-full" type="button" data-action="request-password-reset">Olvidé mi contraseña</button>
           <p class="mt-5 text-center text-xs leading-5 text-slate-400">Solo las personas autorizadas pueden entrar. Tus datos se consultan con tu sesión personal.</p>
         </div>
       </section>
