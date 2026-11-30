@@ -57,12 +57,18 @@ const DB_NAME = "mi-caja-offline-v1";
 const DB_VERSION = 2;
 let dbPromise;
 let refreshPromise;
+let refreshPromiseOwner = null;
+let sessionTransition = 0;
 let cancellingTransaction = false;
 let verifyingAccess = false;
 let enteringDemo = false;
 
 function h(value = "") {
   return String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[char]);
+}
+
+function normalizedPersonName(value) {
+  return String(value || "").normalize("NFKC").trim().replace(/\s+/g, " ").toLocaleLowerCase("es-MX").normalize("NFD").replace(/\p{M}/gu, "");
 }
 
 function money(value = 0) {
@@ -118,13 +124,13 @@ function toast(message, type = "info") {
 
 function isNetworkError(error) {
   const message = String(error?.message || error || "").toLowerCase();
-  return !isOnline() || error?.name === "TypeError" || message.includes("fetch") || message.includes("network") || message.includes("failed to send") || message.includes("load failed");
+  return !isOnline() || message.includes("fetch") || message.includes("network") || message.includes("failed to send") || message.includes("load failed") || message.includes("err_internet_disconnected");
 }
 
 function isDefinitiveServerRejection(error) {
   const code = String(error?.code || "");
   const status = Number(error?.status || error?.statusCode || 0);
-  return /^[A-Z0-9]{5}$/.test(code) || (status >= 400 && status < 500);
+  return /^[A-Z0-9]{5}$/.test(code) || (status >= 400 && status < 500 && ![408, 425, 429].includes(status));
 }
 
 function friendlyError(error) {
@@ -138,7 +144,7 @@ function friendlyError(error) {
   if (lower.includes("no se permiten operaciones futuras") || lower.includes("sabado futuro") || lower.includes("sábado futuro")) return "No puedes registrar una fecha futura.";
   if (lower.includes("fecha queda fuera del ciclo") || lower.includes("fuera del ciclo")) return "La fecha debe quedar dentro de la caja abierta.";
   if (lower.includes("periodo ya fue cerrado") || lower.includes("período ya fue cerrado")) return "Ese sábado ya se cerró. Elige una fecha que siga abierta.";
-  if (lower.includes("arqueo debe ser secuencial") || lower.includes("arqueo debe ser secuencial")) return "Debes cerrar los sábados en orden. Revisa cuál fecha sigue.";
+  if (lower.includes("arqueo debe ser secuencial")) return "Debes cerrar los sábados en orden. Revisa cuál fecha sigue.";
   if (lower.includes("requiere nota de ajuste")) return "La diferencia supera $10. Escribe una explicación de al menos cinco caracteres.";
   if (lower.includes("excede el saldo pendiente")) return "El abono es mayor que lo que falta por pagar.";
   if (lower.includes("no se puede anular este abono porque hay pagos posteriores")) return "No se puede anular este pago porque ya hay abonos posteriores; así protegemos el cálculo de réditos que ya quedó guardado.";
@@ -160,8 +166,8 @@ function friendlyError(error) {
   if (lower.includes("duplicate key") || lower.includes("ex_ciclos_sin_traslape")) return "Ese período se cruza con otra caja que ya existe.";
   if (lower.includes("permission denied") || lower.includes("row-level security") || lower.includes("rls")) return "Esta cuenta no tiene permiso para ese cambio. Vuelve a entrar con la cuenta administradora.";
   if (lower.includes("foreign key") || lower.includes("violates check") || lower.includes("not-null") || lower.includes("null value")) return "Algún dato no coincide con las reglas de la caja. Revisa la persona, el préstamo y la fecha.";
-  if (isNetworkError(error)) return "No hay conexión con internet. El movimiento se quedará guardado para sincronizarse.";
-  return "No se pudo guardar. Revisa que los datos estén completos, que la caja siga abierta y vuelve a intentar.";
+  if (isNetworkError(error)) return "No se pudo conectar con Supabase. Revisa tu internet y vuelve a intentar; si estabas guardando un movimiento, confirma primero si quedó registrado antes de repetirlo.";
+  return "No se pudo completar la operación. Revisa los datos y los permisos de la cuenta; si continúa, solicita una revisión.";
 }
 
 function db() {
@@ -197,9 +203,16 @@ async function storeGetAll(storeName) {
 async function storePut(storeName, value) {
   const database = await db();
   return new Promise((resolve, reject) => {
-    const request = database.transaction(storeName, "readwrite").objectStore(storeName).put(value);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    const transaction = database.transaction(storeName, "readwrite");
+    const request = transaction.objectStore(storeName).put(value);
+    let result;
+    let settled = false;
+    const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+    request.onsuccess = () => { result = request.result; };
+    request.onerror = () => fail(request.error || new Error("No se pudo guardar la información en este teléfono."));
+    transaction.oncomplete = () => { if (!settled) { settled = true; resolve(result); } };
+    transaction.onerror = () => fail(transaction.error || new Error("No se pudo guardar la información en este teléfono."));
+    transaction.onabort = () => fail(transaction.error || new Error("No se pudo completar el guardado en este teléfono."));
   });
 }
 
@@ -218,36 +231,50 @@ async function storeQueueRecords(records) {
 async function storeDelete(storeName, key) {
   const database = await db();
   return new Promise((resolve, reject) => {
-    const request = database.transaction(storeName, "readwrite").objectStore(storeName).delete(key);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
+    const transaction = database.transaction(storeName, "readwrite");
+    const request = transaction.objectStore(storeName).delete(key);
+    let settled = false;
+    const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+    request.onerror = () => fail(request.error || new Error("No se pudo quitar la información de este teléfono."));
+    transaction.oncomplete = () => { if (!settled) { settled = true; resolve(); } };
+    transaction.onerror = () => fail(transaction.error || new Error("No se pudo quitar la información de este teléfono."));
+    transaction.onabort = () => fail(transaction.error || new Error("No se pudo completar el cambio en este teléfono."));
   });
 }
 
-function cacheKey(name) { return `${state.user?.id || "signed-out"}:${name}`; }
+function cacheKey(name, userId = state.user?.id) { return `${userId || "signed-out"}:${name}`; }
 
-function phoneKey(personId) { return `${state.user?.id || "signed-out"}:${personId}`; }
+function phoneKey(personId, userId = state.user?.id) { return `${userId || "signed-out"}:${personId}`; }
 
-async function saveContactPhone(personId, phone) {
+async function saveContactPhone(personId, phone, userId = state.user?.id) {
   const clean = String(phone || "").replace(/\D/g, "");
-  if (!clean) return;
-  await storePut("contact_phones", { key: phoneKey(personId), phone: clean });
-  state.contactPhones[personId] = clean;
+  if (!clean || !userId) return false;
+  try {
+    await storePut("contact_phones", { key: phoneKey(personId, userId), phone: clean });
+    if (state.user?.id === userId) state.contactPhones[personId] = clean;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-async function loadContactPhones() {
+async function loadContactPhones(userId = state.user?.id) {
+  if (!userId) { state.contactPhones = {}; return; }
   try {
-    const prefix = `${state.user?.id || "signed-out"}:`;
-    state.contactPhones = Object.fromEntries((await storeGetAll("contact_phones"))
+    const prefix = `${userId}:`;
+    const rows = await storeGetAll("contact_phones");
+    if (state.user?.id !== userId) return;
+    state.contactPhones = Object.fromEntries(rows
       .filter((row) => row.key.startsWith(prefix)).map((row) => [row.key.slice(prefix.length), row.phone]));
   } catch { state.contactPhones = {}; }
 }
 
-async function getContactPhone(personId) {
+async function getContactPhone(personId, userId = state.user?.id) {
+  const key = phoneKey(personId, userId);
   try {
     const database = await db();
     return await new Promise((resolve, reject) => {
-      const request = database.transaction("contact_phones", "readonly").objectStore("contact_phones").get(phoneKey(personId));
+      const request = database.transaction("contact_phones", "readonly").objectStore("contact_phones").get(key);
       request.onsuccess = () => resolve(request.result?.phone || "");
       request.onerror = () => reject(request.error);
     });
@@ -283,15 +310,16 @@ function loanInterestBalance(loan, asOf = todayMx()) {
   return Math.max(0, Number(loan.interes_total || 0) + unposted - paid);
 }
 
-async function cacheWrite(name, value) {
-  try { await storePut("cache", { key: cacheKey(name), value, updated_at: new Date().toISOString() }); } catch { /* cache is a convenience; auth/RLS still protect server data */ }
+async function cacheWrite(name, value, userId = state.user?.id) {
+  try { await storePut("cache", { key: cacheKey(name, userId), value, updated_at: new Date().toISOString() }); } catch { /* cache is a convenience; auth/RLS still protect server data */ }
 }
 
-async function cacheRead(name) {
+async function cacheRead(name, userId = state.user?.id) {
+  const key = cacheKey(name, userId);
   try {
     const database = await db();
     return await new Promise((resolve, reject) => {
-      const request = database.transaction("cache", "readonly").objectStore("cache").get(cacheKey(name));
+      const request = database.transaction("cache", "readonly").objectStore("cache").get(key);
       request.onsuccess = () => resolve(request.result?.value ?? null);
       request.onerror = () => reject(request.error);
     });
@@ -310,7 +338,7 @@ async function refreshPending() {
 function resetData() {
   state.cycles = []; state.people = []; state.loans = []; state.transactions = [];
   state.arqueos = []; state.gains = []; state.closures = []; state.shares = [];
-  state.liquidity = null; state.expectedBalances = null; state.flow = [];
+  state.liquidity = null; state.expectedBalances = null; state.flow = []; state.loading = false;
 }
 
 function renderLogin(message = "", emailValue = state.user?.email || "", messageType = "error") {
@@ -329,11 +357,15 @@ function renderLogin(message = "", emailValue = state.user?.email || "", message
           <p class="mt-2 text-sm leading-6 text-slate-500">Entra con tu correo y contraseña para ver la información de tu caja.</p>
           ${message ? `<div class="mt-5 rounded-xl px-4 py-3 text-sm ${messageType === "success" ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-800"}" role="${messageType === "success" ? "status" : "alert"}">${h(message)}</div>` : ""}
           <form id="login-form" class="mt-6 space-y-4">
-            <label class="field-label">Correo electrónico<input class="field" name="email" type="text" inputmode="email" autocomplete="username" required value="${h(emailValue)}" placeholder="tu@correo.com" /></label>
+            <label class="field-label">Correo electrónico<input class="field" name="email" type="email" inputmode="email" autocomplete="username" required value="${h(emailValue)}" placeholder="tu@correo.com" /></label>
             <label class="field-label">Contraseña<input class="field" name="password" type="password" autocomplete="current-password" required /></label>
             <button class="btn-primary w-full" type="submit">Entrar a Mi Caja</button>
           </form>
           <button class="btn-quiet mt-3 w-full" type="button" data-action="request-password-reset">Olvidé mi contraseña</button>
+          <div class="mt-5 border-t border-slate-100 pt-4 text-center">
+            <button class="btn-secondary w-full" type="button" data-action="demo-login">Ver ejemplo con datos ficticios</button>
+            <p class="mt-2 text-xs text-slate-400">El ejemplo no consulta ni modifica tu caja.</p>
+          </div>
           <p class="mt-5 text-center text-xs leading-5 text-slate-400">Solo las personas autorizadas pueden entrar. Tus datos se consultan con tu sesión personal.</p>
         </div>
       </section>
@@ -421,14 +453,37 @@ async function submitPasswordRecovery(form) {
   await startSession(state.session);
 }
 
+function demoSeason(startYear) {
+  const decemberFirst = `${startYear}-12-01`;
+  const weekday = new Date(`${decemberFirst}T00:00:00Z`).getUTCDay();
+  const start = addDays(decemberFirst, (6 - weekday + 7) % 7);
+  const end = lastSaturdayOnOrBefore(`${startYear + 1}-11-30`);
+  return { startYear, start, end, name: `Temporada ${startYear}–${startYear + 1}` };
+}
+
 function seedDemoData() {
   const cycleId = "demo-cycle-current";
   const personIds = { erick: "demo-person-erick", ana: "demo-person-ana", luisa: "demo-person-luisa", javier: "demo-person-javier" };
   const today = todayMx();
-  const currentSaturday = lastSaturdayOnOrBefore(today);
-  const previousSaturday = addDays(currentSaturday, -7);
-  const fortnightSaturday = addDays(currentSaturday, -14);
-  const olderSaturday = addDays(currentSaturday, -21);
+  const calendarYear = Number(today.slice(0, 4));
+  const seasonYear = calendarYear - (Number(today.slice(5, 7)) === 12 ? 0 : 1);
+  let activeDemoSeason = demoSeason(seasonYear);
+  if (today > activeDemoSeason.end) activeDemoSeason = demoSeason(seasonYear + 1);
+  const priorDemoSeason = demoSeason(activeDemoSeason.startYear - 1);
+  const sampleSaturday = lastSaturdayOnOrBefore(today) < activeDemoSeason.start
+    ? activeDemoSeason.start
+    : lastSaturdayOnOrBefore(today) > activeDemoSeason.end ? activeDemoSeason.end : lastSaturdayOnOrBefore(today);
+  const sampleWeek = (weeksBack) => {
+    const candidate = addDays(sampleSaturday, -7 * weeksBack);
+    return candidate < activeDemoSeason.start ? activeDemoSeason.start : candidate;
+  };
+  const currentSaturday = sampleWeek(0);
+  const previousSaturday = sampleWeek(1);
+  const fortnightSaturday = sampleWeek(2);
+  const olderSaturday = sampleWeek(3);
+  const erickLoanDate = sampleWeek(5);
+  const anaLoanDate = sampleWeek(7);
+  const javierLoanDate = sampleWeek(3);
   state.isDemo = true;
   state.user = { id: "demo-user-local-only", email: "admin@mi-caja-demo.local", user_metadata: { name: "Milo", must_change_password: false } };
   state.session = { user: state.user, demo: true };
@@ -439,8 +494,8 @@ function seedDemoData() {
   state.missedWeeks = { [`${personIds.ana}:${currentSaturday}`]: true };
   const previousCycleId = "demo-cycle-previous";
   state.cycles = [
-    { id: cycleId, owner_id: state.user.id, nombre: "Temporada 2025–2026", fecha_inicio: "2025-12-06", fecha_fin: "2026-11-28", activo: true, saldo_inicial_efectivo: 0, saldo_inicial_transferencias: 0, reserva_minima: 0 },
-    { id: previousCycleId, owner_id: state.user.id, nombre: "Temporada 2024–2025", fecha_inicio: "2024-12-07", fecha_fin: "2025-11-29", activo: false, saldo_inicial_efectivo: 0, saldo_inicial_transferencias: 0, reserva_minima: 0 }
+    { id: cycleId, owner_id: state.user.id, nombre: activeDemoSeason.name, fecha_inicio: activeDemoSeason.start, fecha_fin: activeDemoSeason.end, activo: true, saldo_inicial_efectivo: 0, saldo_inicial_transferencias: 0, reserva_minima: 0 },
+    { id: previousCycleId, owner_id: state.user.id, nombre: priorDemoSeason.name, fecha_inicio: priorDemoSeason.start, fecha_fin: priorDemoSeason.end, activo: false, saldo_inicial_efectivo: 0, saldo_inicial_transferencias: 0, reserva_minima: 0 }
   ];
   state.people = [
     { id: personIds.erick, owner_id: state.user.id, nombre: "Erick Pardo", tipo: "socio", estatus: "activo", limite_credito: 0 },
@@ -449,9 +504,9 @@ function seedDemoData() {
     { id: personIds.javier, owner_id: state.user.id, nombre: "Javier Cruz", tipo: "externo", estatus: "activo", limite_credito: 3000 }
   ];
   state.loans = [
-    { id: "demo-loan-erick", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.erick, capital_original: 2000, tasa_interes: 0.05, interes_total: 100, periodos_interes_calculados: 1, estado: "activo", fecha_desembolso: "2026-10-24", fecha_vencimiento: currentSaturday, metodo_pago: "efectivo" },
-    { id: "demo-loan-ana", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.ana, capital_original: 4000, tasa_interes: 0.05, interes_total: 400, periodos_interes_calculados: 2, estado: "activo", fecha_desembolso: "2026-10-10", fecha_vencimiento: olderSaturday, metodo_pago: "transferencia" },
-    { id: "demo-loan-javier", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.javier, capital_original: 1500, tasa_interes: 0.05, interes_total: 0, periodos_interes_calculados: 0, estado: "activo", fecha_desembolso: "2026-11-07", fecha_vencimiento: "2026-11-28", metodo_pago: "efectivo" }
+    { id: "demo-loan-erick", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.erick, capital_original: 2000, tasa_interes: 0.05, interes_total: 100, periodos_interes_calculados: 1, estado: "activo", fecha_desembolso: erickLoanDate, fecha_vencimiento: currentSaturday, metodo_pago: "efectivo" },
+    { id: "demo-loan-ana", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.ana, capital_original: 4000, tasa_interes: 0.05, interes_total: 400, periodos_interes_calculados: 2, estado: "activo", fecha_desembolso: anaLoanDate, fecha_vencimiento: olderSaturday, metodo_pago: "transferencia" },
+    { id: "demo-loan-javier", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.javier, capital_original: 1500, tasa_interes: 0.05, interes_total: 0, periodos_interes_calculados: 0, estado: "activo", fecha_desembolso: javierLoanDate, fecha_vencimiento: activeDemoSeason.end, metodo_pago: "efectivo" }
   ];
   state.transactions = [
     { id: "demo-tx-erick-savings", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.erick, tipo_movimiento: "ahorro_semanal", monto: 350, fecha_operacion: fortnightSaturday, metodo_pago: "efectivo", anulado: false, creado_at: `${fortnightSaturday}T12:00:00Z` },
@@ -688,7 +743,7 @@ function nextQueuedAt() {
 }
 
 function queueErrorText(item) {
-  if (/p_id ya fue usado/i.test(String(item.last_error || ""))) return "El servidor ya tiene este folio con otros datos. No lo reenvíes ni lo quites del teléfono; revisa el historial antes de continuar.";
+  if (/p_id ya fue usado/i.test(String(item.last_error || ""))) return "Supabase ya guarda otro movimiento con este folio. Este intento no se aplicó. Revisa el historial; si el registro guardado es el correcto, puedes quitar esta copia pendiente del teléfono.";
   if (item.status !== "blocked" && item.last_error) return "No se confirmó el resultado por la conexión. Se reintentará con el mismo folio y los mismos datos para evitar duplicados.";
   return friendlyError(item.last_error);
 }
@@ -740,7 +795,7 @@ function renderQueueEntry(item) {
         <button class="btn-primary w-full" type="submit">Guardar corrección y reenviar</button>
       </form>
     </details>`;
-  const actions = blocked ? `<div class="mt-2 flex flex-wrap gap-2">${conflict ? "" : `<button class="btn-quiet px-2 py-1 text-xs" data-action="retry-queue" data-id="${h(item.id)}">Reintentar igual</button><button class="btn-quiet px-2 py-1 text-xs text-rose-700" data-action="discard-queue" data-id="${h(item.id)}">Descartar del teléfono</button>`}</div>${correction}` : `<p class="mt-2 text-xs text-slate-500">Se volverá a enviar automáticamente al recuperar conexión.</p>`;
+  const actions = blocked ? `<div class="mt-2 flex flex-wrap gap-2">${conflict ? `<button class="btn-quiet px-2 py-1 text-xs text-rose-700" data-action="discard-queue" data-id="${h(item.id)}">Quitar esta copia del teléfono</button>` : `<button class="btn-quiet px-2 py-1 text-xs" data-action="retry-queue" data-id="${h(item.id)}">Reintentar igual</button><button class="btn-quiet px-2 py-1 text-xs text-rose-700" data-action="discard-queue" data-id="${h(item.id)}">Descartar del teléfono</button>`}</div>${correction}` : `<p class="mt-2 text-xs text-slate-500">Se volverá a enviar automáticamente al recuperar conexión.</p>`;
   return `<article class="rounded-xl border ${blocked ? "border-rose-200 bg-rose-50/40" : "border-slate-100"} p-3"><div class="flex items-start justify-between gap-2"><div><p class="text-sm font-bold">${h(queuedLabel(item))}</p><p class="text-xs text-slate-500">${dateText(queuedDate(item))} · ${money(queuedAmount(item))}</p><p class="mt-1 text-[11px] text-slate-400">Folio: ${h(payload.p_id)}</p></div><span class="badge ${blocked ? "badge-red" : "badge-amber"}">${blocked ? "Falló · requiere revisión" : "En espera"}</span></div>${item.last_error ? `<p class="mt-2 text-sm ${blocked ? "font-semibold text-rose-800" : "text-amber-800"}">${h(queueErrorText(item))}</p>` : ""}${actions}</article>`;
 }
 
@@ -979,7 +1034,7 @@ function whatsappLink(person) {
     if (!phoneInput) return;
     phone = phoneInput.replace(/\D/g, "");
     if (phone.length < 10 || phone.length > 15) { toast("Escribe un número con lada de país, por ejemplo 5215512345678.", "error"); return; }
-    saveContactPhone(person.id, phone).then(() => toast("Teléfono guardado en este dispositivo.", "success"));
+    saveContactPhone(person.id, phone).then((saved) => toast(saved ? "Teléfono guardado en este dispositivo." : "No se pudo guardar el teléfono en este dispositivo. El recordatorio se abrirá, pero tendrás que volver a capturarlo después.", saved ? "success" : "error"));
   }
   const hour = Number(new Intl.DateTimeFormat("en-US", { hour: "2-digit", hourCycle: "h23", timeZone: "America/Mexico_City" }).format(new Date()));
   const greeting = hour >= 5 && hour < 12 ? "buenos días" : hour >= 12 && hour < 19 ? "buenas tardes" : "buenas noches";
@@ -1205,11 +1260,13 @@ async function fetchAll(table, select = "*", orderColumn = "id") {
   }
 }
 
-async function loadCachedData() {
+async function loadCachedData(userId = state.user?.id) {
+  if (!userId) return;
   const [cycles, people, loans, transactions, arqueos, gains, closures, shares, flow] = await Promise.all([
-    cacheRead("cycles"), cacheRead("people"), cacheRead("loans"), cacheRead("transactions"),
-    cacheRead("arqueos"), cacheRead("gains"), cacheRead("closures"), cacheRead("shares"), cacheRead("flow")
+    cacheRead("cycles", userId), cacheRead("people", userId), cacheRead("loans", userId), cacheRead("transactions", userId),
+    cacheRead("arqueos", userId), cacheRead("gains", userId), cacheRead("closures", userId), cacheRead("shares", userId), cacheRead("flow", userId)
   ]);
+  if (state.user?.id !== userId) return;
   if (cycles) state.cycles = cycles;
   if (people) state.people = people;
   if (loans) state.loans = loans;
@@ -1223,9 +1280,17 @@ async function loadCachedData() {
 }
 
 async function refreshData() {
-  if (refreshPromise) return refreshPromise;
-  if (!state.user || state.isDemo || !isOnline()) return;
-  refreshPromise = (async () => {
+  const userId = state.user?.id;
+  if (!userId || state.isDemo || !isOnline()) return;
+  if (refreshPromise) {
+    if (refreshPromiseOwner === userId) return refreshPromise;
+    await refreshPromise;
+    if (state.user?.id !== userId) return;
+    return refreshData();
+  }
+  refreshPromiseOwner = userId;
+  let request;
+  request = (async () => {
     state.loading = true;
     renderShell();
     try {
@@ -1233,6 +1298,7 @@ async function refreshData() {
         fetchAll("ciclos"), fetchAll("socios_y_clientes"), fetchAll("prestamos"), fetchAll("transacciones"),
         fetchAll("arqueos_semanales"), fetchAll("v_ganancias", "*", "ciclo_id"), fetchAll("cierres_ciclo"), fetchAll("reparto_utilidades")
       ]);
+      if (state.user?.id !== userId) return;
       state.cycles = cycles.sort((a,b) => String(b.fecha_inicio).localeCompare(String(a.fecha_inicio)));
       state.people = people.sort((a,b) => a.nombre.localeCompare(b.nombre, "es"));
       state.loans = loans;
@@ -1250,35 +1316,43 @@ async function refreshData() {
       state.flow = [];
       if (cycle) {
         const { data: liquidity, error: liquidityError } = await supabase.rpc("liquidez_actual", { p_ciclo_id: cycle.id });
-        if (!liquidityError) state.liquidity = liquidity;
+        if (state.user?.id !== userId) return;
+        if (liquidityError) throw liquidityError;
+        state.liquidity = liquidity;
         if (cycle.activo && cycle.fecha_fin <= todayMx()) {
           const [cash, bank] = await Promise.all([
             supabase.rpc("fn_efectivo_disponible", { p_ciclo_id: cycle.id, p_fecha: cycle.fecha_fin }),
             supabase.rpc("fn_saldo_transferencias", { p_ciclo_id: cycle.id, p_fecha: cycle.fecha_fin })
           ]);
-          if (!cash.error && !bank.error) state.expectedBalances = { efectivo: Number(cash.data), transferencias: Number(bank.data) };
+          if (state.user?.id !== userId) return;
+          if (cash.error || bank.error) throw cash.error || bank.error;
+          state.expectedBalances = { efectivo: Number(cash.data), transferencias: Number(bank.data) };
         }
         const { data: flow, error: flowError } = await supabase.from("v_flujo_semanal").select("*").eq("ciclo_id", cycle.id).order("semana_sabado", { ascending: true });
+        if (state.user?.id !== userId) return;
         if (!flowError) state.flow = flow || [];
+        else toast("No pudimos cargar el resumen de movimientos por semana. Actualiza la pantalla o revisa tu conexión.", "error");
       }
+      if (state.user?.id !== userId) return;
       await Promise.all([
-        cacheWrite("cycles", state.cycles), cacheWrite("people", state.people), cacheWrite("loans", state.loans),
-        cacheWrite("transactions", state.transactions), cacheWrite("arqueos", state.arqueos), cacheWrite("gains", state.gains),
-        cacheWrite("closures", state.closures), cacheWrite("shares", state.shares), cacheWrite("flow", state.flow)
+        cacheWrite("cycles", state.cycles, userId), cacheWrite("people", state.people, userId), cacheWrite("loans", state.loans, userId),
+        cacheWrite("transactions", state.transactions, userId), cacheWrite("arqueos", state.arqueos, userId), cacheWrite("gains", state.gains, userId),
+        cacheWrite("closures", state.closures, userId), cacheWrite("shares", state.shares, userId), cacheWrite("flow", state.flow, userId)
       ]);
-      state.refreshAt = new Date().toISOString();
+      if (state.user?.id === userId) state.refreshAt = new Date().toISOString();
     } catch (error) {
-      toast(friendlyError(error), "error");
+      if (state.user?.id === userId) toast(friendlyError(error), "error");
     } finally {
-      state.loading = false;
-      renderShell();
-      refreshPromise = null;
+      if (state.user?.id === userId) { state.loading = false; renderShell(); }
+      if (refreshPromise === request) { refreshPromise = null; refreshPromiseOwner = null; }
     }
   })();
-  return refreshPromise;
+  refreshPromise = request;
+  return request;
 }
 
 async function startSession(session) {
+  const transition = ++sessionTransition;
   state.isDemo = false;
   state.session = session || null;
   state.user = session?.user || null;
@@ -1305,12 +1379,16 @@ async function startSession(session) {
   loadLocalPreferences();
   appScreen.classList.remove("hidden");
   authScreen.classList.add("hidden");
-  await loadCachedData();
-  await loadContactPhones();
+  await loadCachedData(session.user.id);
+  if (transition !== sessionTransition) return;
+  await loadContactPhones(session.user.id);
+  if (transition !== sessionTransition) return;
   await refreshPending();
+  if (transition !== sessionTransition) return;
   renderShell();
   if (isOnline()) {
     await refreshData();
+    if (transition !== sessionTransition) return;
     await syncQueue();
   }
 }
@@ -1321,11 +1399,10 @@ async function submitLogin(form) {
   const password = String(data.get("password") || "");
   const button = form.querySelector("button[type=submit]");
   button.disabled = true; button.textContent = "Entrando…";
-  if (email.toLowerCase() === "admin" && password === "root") { await submitDemoLogin(); return; }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { renderLogin("Escribe el correo electrónico y la contraseña de tu cuenta."); return; }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { renderLogin("Escribe el correo electrónico y la contraseña de tu cuenta.", email); return; }
   setPasswordRecovery(false);
   const { data: result, error } = await supabase.auth.signInWithPassword({ email, password });
-  if (error) { renderLogin(error.message.toLowerCase().includes("invalid login credentials") ? "El correo o la contraseña no son correctos." : friendlyError(error)); return; }
+  if (error) { renderLogin(error.message.toLowerCase().includes("invalid login credentials") ? "El correo o la contraseña no son correctos." : friendlyError(error), email); return; }
   await startSession(result.session);
 }
 
@@ -1463,22 +1540,26 @@ async function saveMovement(form) {
 
 async function syncQueue() {
   if (state.syncing || !isOnline() || !state.user || state.isDemo) return;
+  const ownerId = state.user.id;
   state.syncing = true;
   renderShell();
   let syncedCount = 0;
   let rejectedCount = 0;
   let firstRejected = "";
   try {
-    let rows = (await storeGetAll("queue")).filter((item) => item.owner_id === state.user.id).sort((a,b) => String(queuedDate(a)).localeCompare(String(queuedDate(b))) || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+    let rows = (await storeGetAll("queue")).filter((item) => item.owner_id === ownerId).sort((a,b) => String(queuedDate(a)).localeCompare(String(queuedDate(b))) || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
     for (const item of rows) {
+      if (state.user?.id !== ownerId) break;
       if (item.status === "blocked") continue;
       try {
         const rpcName = item.action === "loan" ? "crear_prestamo" : item.action === "income" ? "registrar_aportacion_cualquier_dia" : "registrar_transaccion";
         const { error } = await supabase.rpc(rpcName, item.payload);
+        if (state.user?.id !== ownerId) break;
         if (error) throw error;
         await storeDelete("queue", item.id);
         syncedCount += 1;
       } catch (error) {
+        if (state.user?.id !== ownerId) break;
         if (isNetworkError(error)) {
           await storePut("queue", { ...item, status: "pending", last_error: error.message || String(error) });
           break;
@@ -1493,13 +1574,17 @@ async function syncQueue() {
       }
     }
   } catch (error) {
-    toast(friendlyError(error), "error");
+    if (state.user?.id === ownerId) toast(friendlyError(error), "error");
   } finally {
     state.syncing = false;
-    await refreshPending();
-    if (syncedCount) toast(`${syncedCount} registro${syncedCount === 1 ? "" : "s"} sincronizado${syncedCount === 1 ? "" : "s"} correctamente.`, "success");
-    if (rejectedCount) toast(`${rejectedCount} movimiento${rejectedCount === 1 ? "" : "s"} requiere${rejectedCount === 1 ? "" : "n"} revisión. ${firstRejected} Los otros pendientes también se intentaron enviar.`, "error");
-    if (isOnline()) await refreshData();
+    if (state.user?.id === ownerId) {
+      await refreshPending();
+      if (syncedCount) toast(`${syncedCount} registro${syncedCount === 1 ? "" : "s"} sincronizado${syncedCount === 1 ? "" : "s"} correctamente.`, "success");
+      if (rejectedCount) toast(`${rejectedCount} movimiento${rejectedCount === 1 ? "" : "s"} requiere${rejectedCount === 1 ? "" : "n"} revisión. ${firstRejected} Los otros pendientes también se intentaron enviar.`, "error");
+      if (isOnline()) await refreshData();
+    } else if (state.user && !state.isDemo && isOnline()) {
+      queueMicrotask(() => syncQueue());
+    }
   }
 }
 
@@ -1601,10 +1686,11 @@ async function createPerson(form) {
   const data = new FormData(form);
   const name = String(data.get("name") || "").trim();
   const phone = String(data.get("phone") || "").replace(/\D/g, "");
+  if (!state.isDemo && state.loading) { toast("Espera a que termine la actualización antes de agregar un contacto.", "info"); return; }
   if (!name) { toast("Escribe el nombre de la persona.", "error"); return; }
   if (phone && (phone.length < 10 || phone.length > 15)) { toast("Revisa el teléfono e incluye la lada del país. Usa solo entre 10 y 15 dígitos.", "error"); return; }
+  if (state.people.some((person) => normalizedPersonName(person.nombre) === normalizedPersonName(name))) { toast("Ya hay un contacto con ese nombre. Búscalo en la lista para evitar duplicarlo.", "error"); return; }
   if (state.isDemo) {
-    if (state.people.some((person) => person.nombre.toLocaleLowerCase("es") === name.toLocaleLowerCase("es"))) { toast("Ya hay un contacto con ese nombre en los datos de prueba.", "error"); return; }
     const person = { id: crypto.randomUUID(), owner_id: state.user.id, nombre: name, tipo: "socio", estatus: "activo", limite_credito: 0 };
     state.people.push(person);
     if (phone) state.contactPhones[person.id] = phone;
@@ -1612,13 +1698,27 @@ async function createPerson(form) {
   }
   if (!isOnline()) { toast("Conéctate para guardar una persona.", "error"); return; }
   const { data: person, error } = await supabase.from("socios_y_clientes").insert({ nombre: name, tipo: "socio", limite_credito: 0 }).select().single();
-  if (error) { toast(friendlyError(error), "error"); return; }
-  if (phone) await saveContactPhone(person.id, phone);
-  toast("Socio agregado a la caja.", "success"); form.reset();
+  if (error) {
+    if (isNetworkError(error)) {
+      await refreshData();
+      if (state.people.some((row) => normalizedPersonName(row.nombre) === normalizedPersonName(name))) {
+        toast("La respuesta se interrumpió, pero el contacto ya aparece en la lista. No lo agregues otra vez.", "info");
+        return;
+      }
+      toast("No se confirmó el alta. Revisa Contactos cuando vuelva la conexión antes de intentarlo otra vez, para evitar duplicados.", "error");
+      return;
+    }
+    toast(friendlyError(error), "error");
+    return;
+  }
+  state.people = [person, ...state.people].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+  const phoneSaved = !phone || await saveContactPhone(person.id, phone);
+  toast(phoneSaved ? "Socio agregado a la caja." : "El socio sí se agregó, pero el teléfono no quedó guardado en este dispositivo. Puedes volver a capturarlo desde Recordar.", phoneSaved ? "success" : "error"); form.reset();
   await refreshData();
 }
 
 async function createLoan(form) {
+  if (!state.isDemo && state.loading) { toast("Espera a que termine la actualización antes de crear el préstamo.", "info"); return; }
   if (!state.isDemo && !isOnline()) { toast("Conéctate para confirmar el préstamo. No se guarda sin internet.", "error"); return; }
   let cycle = selectedCycle();
   const data = new FormData(form);
@@ -1648,7 +1748,7 @@ async function createLoan(form) {
   const weeks = Math.floor((Date.parse(`${cycle.fecha_fin}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / (7 * 86400000));
   if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) { toast("El préstamo debe entregarse antes del último sábado para que haya tiempo de liquidarlo.", "error"); return; }
   if (choice === "__new__") {
-    const existing = state.people.find((person) => person.tipo === "externo" && person.nombre.trim().toLocaleLowerCase("es") === newName.toLocaleLowerCase("es"));
+    const existing = state.people.find((person) => person.tipo === "externo" && normalizedPersonName(person.nombre) === normalizedPersonName(newName));
     let person = existing || null;
     if (!person) {
       if (state.isDemo) {
@@ -1658,14 +1758,20 @@ async function createLoan(form) {
         const { data: created, error } = await supabase.from("socios_y_clientes").insert({ nombre: newName, tipo: "externo", limite_credito: Number(capital.toFixed(2)) }).select().single();
         if (error) {
           await refreshData();
-          person = state.people.find((row) => row.tipo === "externo" && row.nombre.trim().toLocaleLowerCase("es") === newName.toLocaleLowerCase("es")) || null;
+          person = state.people.find((row) => row.tipo === "externo" && normalizedPersonName(row.nombre) === normalizedPersonName(newName)) || null;
           if (!person) { toast(friendlyError(error), "error"); return; }
-        } else person = created;
+        } else {
+          person = created;
+          state.people = [person, ...state.people.filter((row) => row.id !== person.id)].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+        }
       }
     }
     participantId = person.id;
-    if (newPhone) await saveContactPhone(person.id, newPhone);
-    if (!state.isDemo) await refreshData();
+    if (newPhone && !await saveContactPhone(person.id, newPhone)) toast("El contacto sí se guardó, pero su teléfono no quedó guardado en este dispositivo.", "error");
+    if (!state.isDemo) {
+      await refreshData();
+      if (!state.people.some((row) => row.id === person.id)) state.people = [person, ...state.people].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+    }
   }
   const participant = state.people.find((person) => person.id === participantId);
   if (!participant || participant.estatus !== "activo") { toast("Ese contacto no está disponible. Actualiza la información e intenta de nuevo.", "error"); return; }
@@ -1780,6 +1886,13 @@ function handleClick(event) {
   const button = event.target.closest("[data-action]");
   if (!button) return;
   const action = button.dataset.action;
+  if (action === "demo-login") {
+    if (enteringDemo) return;
+    button.disabled = true;
+    button.textContent = "Preparando ejemplo…";
+    void submitDemoLogin();
+    return;
+  }
   if (action === "toggle-menu") { state.menuOpen = !state.menuOpen; renderShell(); return; }
   if (action === "request-password-reset") {
     const email = String(authScreen.querySelector('[name="email"]')?.value || "").trim();
@@ -1842,8 +1955,12 @@ function handleClick(event) {
   if (action === "select-cycle") { state.selectedCycleId = button.dataset.id; state.view = "inicio"; renderShell(); if (isOnline()) refreshData(); return; }
   if (action === "discard-queue") {
     const item = state.pending.find((row) => row.id === button.dataset.id);
-    if (!item || item.status !== "blocked" || /p_id ya fue usado/i.test(String(item.last_error || ""))) { toast("Solo puedes descartar un movimiento que el servidor rechazó. Revisa el folio si el mensaje indica que ya fue usado.", "error"); return; }
-    if (!window.confirm("¿Quitar este movimiento guardado de este dispositivo? No se enviará al servidor.")) return;
+    if (!item || item.status !== "blocked") { toast("Solo puedes quitar un movimiento que el servidor rechazó.", "error"); return; }
+    const conflict = /p_id ya fue usado/i.test(String(item.last_error || ""));
+    const confirmMessage = conflict
+      ? "Supabase ya guarda un movimiento con este folio y datos distintos. Quitar esta copia solo la elimina de este teléfono; no borra ni modifica el movimiento que ya está en Supabase. Revisa el historial antes de continuar. ¿Quitar esta copia?"
+      : "¿Quitar este movimiento guardado de este dispositivo? No se enviará al servidor.";
+    if (!window.confirm(confirmMessage)) return;
     storeDelete("queue", button.dataset.id).then(refreshPending).catch((error) => toast(friendlyError(error), "error")); return;
   }
   if (action === "retry-queue") {
@@ -1858,6 +1975,7 @@ async function handleSubmit(event) {
   if (!(form instanceof HTMLFormElement)) return;
   event.preventDefault();
   if (form.dataset.busy === "true") return;
+  if (state.loading && ["movement-form", "person-form", "loan-form", "collection-form", "final-reconcile-form"].includes(form.id)) { toast("Estamos actualizando los datos de la caja. Espera un momento y vuelve a guardar.", "info"); return; }
   if (state.syncing && !["login-form", "password-form", "profile-password-form", "password-reset-request-form"].includes(form.id)) { toast("Espera a que termine la sincronización antes de guardar otra cosa.", "info"); return; }
   form.dataset.busy = "true";
   const button = form.querySelector("button[type=submit]");

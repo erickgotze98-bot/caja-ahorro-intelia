@@ -6,7 +6,7 @@ Aplicación web privada para administrar ahorros y préstamos. Usa HTML, JavaScr
 
 - Inicio de sesión con Supabase Auth. Si el perfil exige cambio de contraseña, se bloquea la app hasta validar la contraseña actual y guardar una nueva.
 - Recuperación de acceso por correo desde la pantalla de inicio; el enlace abre un formulario para crear una contraseña nueva sin conocer la anterior.
-- Modo de simulación local desde el mismo formulario; no consulta ni escribe datos reales de Supabase.
+- Modo de simulación local con un botón claramente marcado; usa datos ficticios, cambia las fechas de temporada según el año y no consulta ni escribe datos reales de Supabase.
 - Resumen financiero, movimientos por mes, pendientes de cobro, préstamos activos y contactos.
 - Calendario por caja y mes, con semanas marcadas por ahorros o pagos, detalle semanal, acceso rápido a registros y salto por semana `#S…`.
 - Calendario compacto por contacto e historial agrupado por mes. Los teléfonos para WhatsApp se guardan solo en el dispositivo.
@@ -17,7 +17,7 @@ Aplicación web privada para administrar ahorros y préstamos. Usa HTML, JavaScr
 
 ## Supabase y seguridad
 
-La app usa la Project URL y la llave publicable proporcionadas para Mi Caja. La llave publicable está pensada para clientes web. Nunca añadas la `service_role` key ni contraseñas al repositorio o al navegador. La protección de datos depende de Supabase Auth, funciones RPC con `p_id` y políticas RLS.
+La app usa la Project URL y la llave publicable proporcionadas para Mi Caja. La llave publicable está pensada para clientes web. Nunca añadas la `service_role` key ni contraseñas al repositorio o al navegador. Los movimientos financieros usan funciones RPC con `p_id` y políticas RLS. El alta de contactos actualmente usa `INSERT` con RLS, porque el esquema permite esa operación y todavía no ofrece una RPC idempotente para crear contactos; esa excepción puede duplicar un contacto si la respuesta se pierde y debe reemplazarse por una RPC con llave de idempotencia para cumplir el diseño de escritura exclusiva por RPC.
 
 Aplica las migraciones del repositorio en orden, incluidas `20261121190000_interest_every_15_days.sql` y `20261121200000_guard_loan_annulment_order.sql`, antes de usar los nuevos cálculos. La primera se detiene si detecta préstamos previos sin conciliación; revisa las cuentas existentes antes de reintentarla. En la base consultada para este cambio no había préstamos registrados.
 
@@ -59,4 +59,5 @@ npx cap sync
 - El interés se reconoce en la base antes de registrar cada abono: 5% por cada periodo completo de 15 días sobre el capital pendiente. Una fecha de abono anterior a otro pago ya guardado se rechaza para no alterar el orden del cálculo.
 - Para mantener consistente el historial de réditos, los abonos de un préstamo se anulan del más reciente al más antiguo. La app bloquea el botón de anulación en pagos anteriores y Supabase aplica la misma regla.
 - La base sigue siendo la autoridad final para fechas, saldos, RLS, permisos e idempotencia. El frontend valida y explica los rechazos, pero no sustituye esas reglas.
-- Los datos de teléfono, preferencias de recordatorio y caché offline permanecen locales en cada dispositivo.
+- Los movimientos en cola y la caché de datos quedan en IndexedDB separados por cuenta. El almacenamiento local del navegador no está cifrado; usa bloqueo del dispositivo y evita compartir el perfil del navegador.
+- Los datos de teléfono y preferencias de recordatorio permanecen locales en cada dispositivo.
