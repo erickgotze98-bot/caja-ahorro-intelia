@@ -2,8 +2,13 @@ import { createClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = "https://gxqcybqrxvpqwrfsswae.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_xxiM51iKXpbYCdxOe_vj-g_C6Mr4CyS";
+const PASSWORD_RECOVERY_KEY = "mi-caja-password-recovery";
 const MAX_DB_AMOUNT = 9999999999.99;
 const LARGE_AMOUNT_CONFIRMATION = 100000;
+function storedPasswordRecovery() {
+  try { return sessionStorage.getItem(PASSWORD_RECOVERY_KEY) === "true"; }
+  catch { return false; }
+}
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
 });
@@ -32,8 +37,16 @@ const state = {
   showMovementForm: false, showPersonForm: false, loanPersonChoice: "", contactPhones: {},
   collectionPersonId: null, collectionReturnView: "alertas", contactFrequency: {},
   calendarPersonId: null, calendarCycleId: null, calendarMonth: "", calendarWeek: "", collectionDate: null,
-  personFilter: "all", missedWeeks: {}, isDemo: false, passwordRecovery: false
+  personFilter: "all", missedWeeks: {}, isDemo: false, passwordRecovery: storedPasswordRecovery()
 };
+
+function setPasswordRecovery(active) {
+  state.passwordRecovery = active;
+  try {
+    if (active) sessionStorage.setItem(PASSWORD_RECOVERY_KEY, "true");
+    else sessionStorage.removeItem(PASSWORD_RECOVERY_KEY);
+  } catch {}
+}
 
 const DB_NAME = "mi-caja-offline-v1";
 const DB_VERSION = 2;
@@ -374,7 +387,7 @@ async function submitPasswordRecovery(form) {
   const metadata = state.user?.user_metadata || {};
   const { data: result, error } = await supabase.auth.updateUser({ password, data: { ...metadata, must_change_password: false } });
   if (error) { renderPasswordRecovery(friendlyError(error)); return; }
-  state.passwordRecovery = false;
+  setPasswordRecovery(false);
   state.user = result.user;
   state.session = { ...state.session, user: result.user };
   await startSession(state.session);
@@ -1243,7 +1256,7 @@ async function startSession(session) {
   state.user = session?.user || null;
   if (state.passwordRecovery) {
     if (!session?.user) {
-      state.passwordRecovery = false;
+      setPasswordRecovery(false);
       renderLogin("El enlace de recuperación ya no es válido. Solicita uno nuevo.");
       return;
     }
@@ -1282,6 +1295,7 @@ async function submitLogin(form) {
   button.disabled = true; button.textContent = "Entrando…";
   if (email.toLowerCase() === "admin" && password === "root") { await submitDemoLogin(); return; }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { renderLogin("Escribe el correo electrónico y la contraseña de tu cuenta."); return; }
+  setPasswordRecovery(false);
   const { data: result, error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) { renderLogin(error.message.toLowerCase().includes("invalid login credentials") ? "El correo o la contraseña no son correctos." : friendlyError(error)); return; }
   await startSession(result.session);
@@ -1896,7 +1910,7 @@ window.addEventListener("storage", () => { if (state.user) refreshPending(); });
 
 supabase.auth.onAuthStateChange((event, session) => {
   if (event === "PASSWORD_RECOVERY") {
-    state.passwordRecovery = true;
+    setPasswordRecovery(true);
     state.session = session;
     state.user = session?.user || null;
     renderPasswordRecovery();
