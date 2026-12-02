@@ -44,7 +44,8 @@ const state = {
   collectionPersonId: null, collectionReturnView: "alertas",
   whatsappPersonId: null, frequencyEditorPersonId: null, frequencySavingId: null,
   calendarPersonId: null, calendarCycleId: null, calendarMonth: "", calendarWeek: "", collectionDate: null,
-  personFilter: "all", missedWeeks: {}, isDemo: false, passwordRecovery: storedPasswordRecovery() || hasPasswordRecoveryMarker()
+  personFilter: "all", missedWeeks: {}, isDemo: false, accessConfirmed: false, mustChangePassword: false,
+  passwordRecovery: storedPasswordRecovery() || hasPasswordRecoveryMarker()
 };
 
 function setPasswordRecovery(active) {
@@ -56,7 +57,7 @@ function setPasswordRecovery(active) {
 }
 
 const DB_NAME = "mi-caja-offline-v1";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 let dbPromise;
 let refreshPromise;
 let refreshPromiseOwner = null;
@@ -66,6 +67,21 @@ let verifyingAccess = false;
 let enteringDemo = false;
 let authBootstrap = true;
 const contactCreatePromises = new Map();
+const queueChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mi-caja-queue") : null;
+
+function announceQueueChange(ownerId) {
+  if (!ownerId) return;
+  if (queueChannel) queueChannel.postMessage({ owner_id: ownerId });
+  else {
+    try { localStorage.setItem("mi-caja-queue-change", `${ownerId}:${Date.now()}:${crypto.randomUUID()}`); } catch {}
+  }
+}
+
+if (queueChannel) {
+  queueChannel.addEventListener("message", (event) => {
+    if (event.data?.owner_id === state.user?.id) refreshPending();
+  });
+}
 
 function h(value = "") {
   return String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[char]);
@@ -80,9 +96,49 @@ function money(value = 0) {
 }
 
 function moneyInputValue(value) {
-  const normalized = String(value ?? "").trim().replace(/\s/g, "").replace(/\$/g, "").replace(/,/g, "");
-  if (!normalized || !/^-?\d*(?:\.\d*)?$/.test(normalized)) return 0;
-  return Number(normalized) || 0;
+  const raw = String(value ?? "").trim().replace(/\s/g, "").replace(/\$/g, "").replace(/,/g, "");
+  if (!raw) return 0;
+  const match = /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(raw);
+  if (!match) return Number.NaN;
+  const cents = BigInt(match[2]) * 100n + BigInt((match[3] || "").padEnd(2, "0") || "0");
+  const signed = match[1] ? -cents : cents;
+  if (signed > BigInt(Number.MAX_SAFE_INTEGER) || signed < BigInt(Number.MIN_SAFE_INTEGER)) return Number.NaN;
+  return Number(signed) / 100;
+}
+
+function centsFromAmount(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return 0;
+    return Math.round(value * 100);
+  }
+  const parsed = moneyInputValue(value);
+  return Number.isFinite(parsed) ? Math.round(parsed * 100) : 0;
+}
+
+function sumMoney(rows, selectAmount) {
+  const cents = rows.reduce((total, row) => total + BigInt(centsFromAmount(selectAmount(row))), 0n);
+  return Number(cents) / 100;
+}
+
+function addMoney(left, right) {
+  return Number(BigInt(centsFromAmount(left)) + BigInt(centsFromAmount(right))) / 100;
+}
+
+function dayDifference(later, earlier) {
+  return Math.floor((Date.parse(`${later}T00:00:00Z`) - Date.parse(`${earlier}T00:00:00Z`)) / 86400000);
+}
+
+function monthLastDay(value) {
+  const [year, month] = value.slice(0, 7).split("-").map(Number);
+  return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+}
+
+function accruedInterest(capital, rate, periods) {
+  if (!periods) return 0;
+  const capitalCents = BigInt(centsFromAmount(capital));
+  const basisPoints = BigInt(Math.max(0, Math.round(Number(rate) * 10000)));
+  const onePeriodCents = (capitalCents * basisPoints + 5000n) / 10000n;
+  return Number(onePeriodCents * BigInt(periods)) / 100;
 }
 
 function moneyField(name, id, { value = "", required = false, placeholder = "0.00", extra = "" } = {}) {
@@ -134,13 +190,18 @@ function isNetworkError(error) {
 function isDefinitiveServerRejection(error) {
   const code = String(error?.code || "");
   const status = Number(error?.status || error?.statusCode || 0);
-  return /^[A-Z0-9]{5}$/.test(code) || (status >= 400 && status < 500 && ![408, 425, 429].includes(status));
+  // Only data/permission/schema errors are permanent. Availability errors,
+  // transaction conflicts and unknown SQLSTATEs stay retryable.
+  if (/^(08|40|53|54|55|57|58)/.test(code)) return false;
+  if (/^(22|23|28|42)/.test(code) || code === "42501" || code === "P0001") return true;
+  return [400, 404, 409, 410, 422].includes(status);
 }
 
 function friendlyError(error) {
   const message = String(error?.message || error || "");
   const lower = message.toLowerCase();
-  if (lower.includes("crear_socio_cliente") || lower.includes("alta de contactos por rpc")) return "Falta activar en Supabase el alta segura de contactos. Aplica la migración nueva y vuelve a intentarlo.";
+  if (lower.includes("crear_socio_cliente") || lower.includes("crear_prestamo_con_contacto") || lower.includes("mi_caja_requiere_cambio_contrasena") || lower.includes("alta de contactos por rpc")) return "Falta aplicar en Supabase una migración de seguridad de Mi Caja. Revisa las migraciones y vuelve a intentarlo.";
+  if (lower.includes("debes cambiar tu contraseña")) return "Antes de entrar, cambia tu contraseña nueva desde el formulario que aparece.";
   if (lower.includes("folio de alta ya se usó")) return "Este intento ya se guardó con otros datos. Revisa Contactos y empieza un alta nueva con la información correcta.";
   if (lower.includes("la solicitud de alta necesita un folio")) return "No pudimos conservar el folio de este alta. Actualiza la página y vuelve a intentar.";
   if (lower.includes("nombre de hasta 200 caracteres")) return "Escribe un nombre de hasta 200 caracteres.";
@@ -157,7 +218,8 @@ function friendlyError(error) {
   if (lower.includes("requiere nota de ajuste")) return "La diferencia supera $10. Escribe una explicación de al menos cinco caracteres.";
   if (lower.includes("excede el saldo pendiente")) return "El abono es mayor que lo que falta por pagar.";
   if (lower.includes("no se puede anular este abono porque hay pagos posteriores")) return "No se puede anular este pago porque ya hay abonos posteriores; así protegemos el cálculo de réditos que ya quedó guardado.";
-  if (lower.includes("no se permite registrar un abono anterior")) return "Ese préstamo ya tiene un pago más reciente. Elige una fecha posterior para conservar el orden del cálculo.";
+  if (lower.includes("no se permite registrar un abono anterior") || lower.includes("fecha del abono debe ser igual o posterior")) return "Ese préstamo ya tiene un pago más reciente. Elige una fecha igual o posterior para conservar el orden del cálculo.";
+  if (lower.includes("calcular réditos en una fecha futura")) return "No puedes calcular réditos en una fecha futura.";
   if (lower.includes("saldo negativo") || lower.includes("saldos no pueden ser negativos")) return "Este movimiento dejaría el dinero disponible por debajo de cero.";
   if (lower.includes("el monto debe ser mayor") || lower.includes("maximo dos decimales") || lower.includes("máximo dos decimales")) return "Revisa que el monto sea mayor que cero y tenga máximo dos decimales.";
   if (lower.includes("asegurar_caja_automatica") || lower.includes("could not find the function") || lower.includes("function public.asegurar")) return "Falta activar la actualización de temporadas automáticas en Supabase. Aplica la migración del proyecto y vuelve a intentarlo.";
@@ -193,6 +255,7 @@ function db() {
         if (!database.objectStoreNames.contains("cache")) database.createObjectStore("cache", { keyPath: "key" });
         if (!database.objectStoreNames.contains("contact_phones")) database.createObjectStore("contact_phones", { keyPath: "key" });
         if (!database.objectStoreNames.contains("contact_attempts")) database.createObjectStore("contact_attempts", { keyPath: "key" });
+        if (!database.objectStoreNames.contains("loan_attempts")) database.createObjectStore("loan_attempts", { keyPath: "key" });
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error || new Error("No se pudo abrir el almacenamiento local."));
@@ -242,7 +305,10 @@ async function storePut(storeName, value) {
     const fail = (error) => { if (!settled) { settled = true; reject(error); } };
     request.onsuccess = () => { result = request.result; };
     request.onerror = () => fail(request.error || new Error("No se pudo guardar la información en este teléfono."));
-    transaction.oncomplete = () => { if (!settled) { settled = true; resolve(result); } };
+    transaction.oncomplete = () => {
+      if (storeName === "queue") announceQueueChange(value.owner_id);
+      if (!settled) { settled = true; resolve(result); }
+    };
     transaction.onerror = () => fail(transaction.error || new Error("No se pudo guardar la información en este teléfono."));
     transaction.onabort = () => fail(transaction.error || new Error("No se pudo completar el guardado en este teléfono."));
   });
@@ -254,7 +320,7 @@ async function storeQueueRecords(records) {
     const transaction = database.transaction("queue", "readwrite");
     const store = transaction.objectStore("queue");
     for (const record of records) store.put(record);
-    transaction.oncomplete = () => resolve();
+    transaction.oncomplete = () => { announceQueueChange(records[0]?.owner_id); resolve(); };
     transaction.onerror = () => reject(transaction.error || new Error("No se pudo guardar el pago en este teléfono."));
     transaction.onabort = () => reject(transaction.error || new Error("No se pudo guardar el pago en este teléfono."));
   });
@@ -268,7 +334,10 @@ async function storeDelete(storeName, key) {
     let settled = false;
     const fail = (error) => { if (!settled) { settled = true; reject(error); } };
     request.onerror = () => fail(request.error || new Error("No se pudo quitar la información de este teléfono."));
-    transaction.oncomplete = () => { if (!settled) { settled = true; resolve(); } };
+    transaction.oncomplete = () => {
+      if (storeName === "queue") announceQueueChange(state.user?.id);
+      if (!settled) { settled = true; resolve(); }
+    };
     transaction.onerror = () => fail(transaction.error || new Error("No se pudo quitar la información de este teléfono."));
     transaction.onabort = () => fail(transaction.error || new Error("No se pudo completar el cambio en este teléfono."));
   });
@@ -311,7 +380,7 @@ async function createContactViaRpc({ name, type, limit, frequency = "semanal" })
     if (typeof id !== "string" || !id) throw new Error("Supabase no confirmó el alta del contacto. Intenta de nuevo con el mismo folio.");
 
     const { data: person, error: readError } = await supabase.from("socios_y_clientes")
-      .select("id,owner_id,nombre,tipo,estatus,limite_credito,frecuencia_aportacion,creado_at")
+      .select("id,owner_id,nombre,tipo,estatus,limite_credito,frecuencia_aportacion,frecuencia_efectiva_desde,creado_at")
       .eq("id", id).single();
     if (readError) throw readError;
     if (!person || person.owner_id !== userId) throw new Error("No pudimos confirmar el contacto en tu cuenta. Actualiza la lista antes de repetir el alta.");
@@ -322,6 +391,26 @@ async function createContactViaRpc({ name, type, limit, frequency = "semanal" })
   contactCreatePromises.set(key, task);
   try { return await task; }
   finally { if (contactCreatePromises.get(key) === task) contactCreatePromises.delete(key); }
+}
+
+async function getLoanAttempt(signature) {
+  const userId = state.user?.id;
+  if (!userId) throw new Error("No autenticado.");
+  const key = `new-external-loan:${userId}`;
+  const attempt = await storeGetOrAdd("loan_attempts", {
+    key, owner_id: userId, signature,
+    p_contacto_id: crypto.randomUUID(), p_prestamo_id: crypto.randomUUID(),
+    created_at: new Date().toISOString()
+  });
+  if (attempt.owner_id !== userId || attempt.signature !== signature) {
+    throw new Error("Hay un préstamo anterior cuya respuesta no se confirmó. Repite exactamente los mismos datos para verificarlo antes de iniciar otro.");
+  }
+  return attempt;
+}
+
+async function clearLoanAttempt(userId = state.user?.id) {
+  if (!userId) return;
+  try { await storeDelete("loan_attempts", `new-external-loan:${userId}`); } catch {}
 }
 
 function cacheKey(name, userId = state.user?.id) { return `${userId || "signed-out"}:${name}`; }
@@ -370,26 +459,21 @@ function firstName(user = state.user) {
   return first ? first[0].toLocaleUpperCase("es") + first.slice(1) : "";
 }
 
-function elapsedLoanPeriods(loan, asOf = todayMx()) {
-  const elapsedDays = Math.floor((Date.parse(`${asOf}T00:00:00Z`) - Date.parse(`${loan.fecha_desembolso}T00:00:00Z`)) / 86400000);
-  return Number.isFinite(elapsedDays) ? Math.floor(Math.max(0, elapsedDays) / 15) : 0;
-}
-
 function accrueDemoLoanInterest(loan, asOf) {
-  const newPeriods = Math.max(0, elapsedLoanPeriods(loan, asOf) - Number(loan.periodos_interes_calculados || 0));
+  const calculatedThrough = loan.fecha_ultimo_calculo_interes || loan.fecha_desembolso;
+  const newPeriods = Math.max(0, Math.floor(Math.max(0, dayDifference(asOf, calculatedThrough)) / 15));
   if (!newPeriods) return;
-  const amount = Math.round(loanCapitalBalance(loan) * Number(loan.tasa_interes || 0.05) * newPeriods * 100) / 100;
-  if (amount > 0) loan.interes_total = Number(loan.interes_total || 0) + amount;
-  loan.periodos_interes_calculados = Number(loan.periodos_interes_calculados || 0) + newPeriods;
+  const amount = accruedInterest(loanCapitalBalance(loan), Number(loan.tasa_interes || 0.05), newPeriods);
+  if (amount > 0) loan.interes_total = addMoney(loan.interes_total || 0, amount);
+  loan.fecha_ultimo_calculo_interes = addDays(calculatedThrough, newPeriods * 15);
 }
 
 function loanInterestBalance(loan, asOf = todayMx()) {
-  const paid = state.transactions.filter((tx) => tx.prestamo_id === loan.id && tx.tipo_movimiento === "abono_prestamo" && !tx.anulado)
-    .reduce((sum, tx) => sum + Number(tx.interes_aplicado || 0), 0);
-  const periodsElapsed = elapsedLoanPeriods(loan, asOf);
-  const periodsNotPosted = Math.max(0, periodsElapsed - Number(loan.periodos_interes_calculados || 0));
-  const unposted = Math.round(loanCapitalBalance(loan) * Number(loan.tasa_interes || 0.05) * periodsNotPosted * 100) / 100;
-  return Math.max(0, Number(loan.interes_total || 0) + unposted - paid);
+  const paid = sumMoney(state.transactions.filter((tx) => tx.prestamo_id === loan.id && tx.tipo_movimiento === "abono_prestamo" && !tx.anulado), (tx) => tx.interes_aplicado);
+  const calculatedThrough = loan.fecha_ultimo_calculo_interes || loan.fecha_desembolso;
+  const periodsNotPosted = Math.floor(Math.max(0, dayDifference(asOf, calculatedThrough)) / 15);
+  const unposted = accruedInterest(loanCapitalBalance(loan), Number(loan.tasa_interes || 0.05), periodsNotPosted);
+  return Math.max(0, addMoney(addMoney(loan.interes_total || 0, unposted), -paid));
 }
 
 async function cacheWrite(name, value, userId = state.user?.id) {
@@ -421,6 +505,7 @@ function resetData() {
   state.cycles = []; state.people = []; state.loans = []; state.transactions = [];
   state.arqueos = []; state.gains = []; state.closures = []; state.shares = [];
   state.liquidity = null; state.expectedBalances = null; state.flow = []; state.loading = false;
+  state.mustChangePassword = false;
 }
 
 function renderLogin(message = "", emailValue = state.user?.email || "", messageType = "error") {
@@ -526,8 +611,7 @@ async function submitPasswordRecovery(form) {
   if (password !== confirm) { renderPasswordRecovery("Las contraseñas no coinciden."); return; }
   const button = form.querySelector('button[type="submit"]');
   if (button) { button.disabled = true; button.textContent = "Guardando…"; }
-  const metadata = state.user?.user_metadata || {};
-  const { data: result, error } = await supabase.auth.updateUser({ password, data: { ...metadata, must_change_password: false } });
+  const { data: result, error } = await supabase.auth.updateUser({ password });
   if (error) { renderPasswordRecovery(friendlyError(error)); return; }
   setPasswordRecovery(false);
   state.user = result.user;
@@ -585,9 +669,9 @@ function seedDemoData() {
     { id: personIds.javier, owner_id: state.user.id, nombre: "Javier Cruz", tipo: "externo", estatus: "activo", limite_credito: 3000 }
   ];
   state.loans = [
-    { id: "demo-loan-erick", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.erick, capital_original: 2000, tasa_interes: 0.05, interes_total: 100, periodos_interes_calculados: 1, estado: "activo", fecha_desembolso: erickLoanDate, fecha_vencimiento: currentSaturday, metodo_pago: "efectivo" },
-    { id: "demo-loan-ana", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.ana, capital_original: 4000, tasa_interes: 0.05, interes_total: 400, periodos_interes_calculados: 2, estado: "activo", fecha_desembolso: anaLoanDate, fecha_vencimiento: olderSaturday, metodo_pago: "transferencia" },
-    { id: "demo-loan-javier", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.javier, capital_original: 1500, tasa_interes: 0.05, interes_total: 0, periodos_interes_calculados: 0, estado: "activo", fecha_desembolso: javierLoanDate, fecha_vencimiento: activeDemoSeason.end, metodo_pago: "efectivo" }
+    { id: "demo-loan-erick", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.erick, capital_original: 2000, tasa_interes: 0.05, interes_total: 100, fecha_ultimo_calculo_interes: addDays(erickLoanDate, 15), estado: "activo", fecha_desembolso: erickLoanDate, fecha_vencimiento: currentSaturday, metodo_pago: "efectivo" },
+    { id: "demo-loan-ana", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.ana, capital_original: 4000, tasa_interes: 0.05, interes_total: 400, fecha_ultimo_calculo_interes: addDays(anaLoanDate, 30), estado: "activo", fecha_desembolso: anaLoanDate, fecha_vencimiento: olderSaturday, metodo_pago: "transferencia" },
+    { id: "demo-loan-javier", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.javier, capital_original: 1500, tasa_interes: 0.05, interes_total: 0, fecha_ultimo_calculo_interes: javierLoanDate, estado: "activo", fecha_desembolso: javierLoanDate, fecha_vencimiento: activeDemoSeason.end, metodo_pago: "efectivo" }
   ];
   state.transactions = [
     { id: "demo-tx-erick-savings", owner_id: state.user.id, ciclo_id: cycleId, participante_id: personIds.erick, tipo_movimiento: "ahorro_semanal", monto: 350, fecha_operacion: fortnightSaturday, metodo_pago: "efectivo", anulado: false, creado_at: `${fortnightSaturday}T12:00:00Z` },
@@ -625,16 +709,16 @@ function recordDemoCollection(items, person) {
     const payload = item.payload;
     if (item.action === "income") {
       state.transactions.push({ id: item.id, ciclo_id: payload.p_ciclo_id, participante_id: person.id, tipo_movimiento: "ahorro_semanal", monto: payload.p_monto, fecha_operacion: payload.p_fecha_operacion, metodo_pago: payload.p_metodo_pago, anulado: false, creado_at: item.created_at });
-      state.liquidity.liquidez_total = Number(state.liquidity.liquidez_total) + Number(payload.p_monto);
+      state.liquidity.liquidez_total = addMoney(state.liquidity.liquidez_total, payload.p_monto);
     } else {
       const loan = state.loans.find((row) => row.id === payload.p_prestamo_id);
       if (loan) accrueDemoLoanInterest(loan, payload.p_fecha_operacion);
       const interestPaid = Math.min(Number(payload.p_monto), loan ? loanInterestBalance(loan, payload.p_fecha_operacion) : 0);
       const capitalPaid = Math.max(0, Number(payload.p_monto) - interestPaid);
       state.transactions.push({ id: item.id, ciclo_id: payload.p_ciclo_id, participante_id: person.id, prestamo_id: payload.p_prestamo_id, tipo_movimiento: "abono_prestamo", monto: payload.p_monto, capital_aplicado: capitalPaid, interes_aplicado: interestPaid, fecha_operacion: payload.p_fecha_operacion, metodo_pago: payload.p_metodo_pago, anulado: false, creado_at: item.created_at });
-      state.liquidity.liquidez_total = Number(state.liquidity.liquidez_total) + Number(payload.p_monto);
+      state.liquidity.liquidez_total = addMoney(state.liquidity.liquidez_total, payload.p_monto);
       const gain = state.gains.find((row) => row.ciclo_id === payload.p_ciclo_id);
-      if (gain) gain.utilidad_neta = Number(gain.utilidad_neta) + interestPaid;
+      if (gain) gain.utilidad_neta = addMoney(gain.utilidad_neta, interestPaid);
     }
   }
   state.transactions.sort((a, b) => String(b.fecha_operacion).localeCompare(String(a.fecha_operacion)));
@@ -644,7 +728,7 @@ function recordDemoCollection(items, person) {
 
 function recordDemoLoan(payload, person) {
   if (state.loans.some((row) => row.id === payload.p_id)) return;
-  state.loans.unshift({ id: payload.p_id, owner_id: state.user.id, ciclo_id: payload.p_ciclo_id, participante_id: person.id, capital_original: payload.p_capital, tasa_interes: 0.05, interes_total: 0, periodos_interes_calculados: 0, estado: "activo", fecha_desembolso: payload.p_fecha_desembolso, fecha_vencimiento: selectedCycle().fecha_fin, metodo_pago: payload.p_metodo_pago });
+  state.loans.unshift({ id: payload.p_id, owner_id: state.user.id, ciclo_id: payload.p_ciclo_id, participante_id: person.id, capital_original: payload.p_capital, tasa_interes: 0.05, interes_total: 0, fecha_ultimo_calculo_interes: payload.p_fecha_desembolso, estado: "activo", fecha_desembolso: payload.p_fecha_desembolso, fecha_vencimiento: selectedCycle().fecha_fin, metodo_pago: payload.p_metodo_pago });
   state.transactions.unshift({ id: `demo-loan-tx-${payload.p_id}`, owner_id: state.user.id, ciclo_id: payload.p_ciclo_id, participante_id: person.id, tipo_movimiento: "desembolso_prestamo", monto: payload.p_capital, fecha_operacion: payload.p_fecha_desembolso, metodo_pago: payload.p_metodo_pago, anulado: false, creado_at: new Date().toISOString() });
   state.liquidity.liquidez_total = Math.max(0, Number(state.liquidity.liquidez_total) - Number(payload.p_capital));
   toast("Préstamo creado solo en los datos de prueba. Supabase no recibió cambios.", "success");
@@ -755,6 +839,7 @@ async function updateContactFrequency(personId, frequency) {
     if (error) throw error;
     if (data !== frequency) throw new Error("Supabase no confirmó el cambio de frecuencia.");
     person.frecuencia_aportacion = frequency;
+    person.frecuencia_efectiva_desde = todayMx();
     state.frequencyEditorPersonId = null;
     toast("Tipo de nómina actualizado.", "success");
   } catch (error) {
@@ -778,12 +863,12 @@ function cycleName(cycle) { return cycle?.nombre || "Sin caja"; }
 function participantName(id) { return state.people.find((person) => person.id === id)?.nombre || "Sin persona"; }
 function activePeople() { return state.people.filter((person) => person.estatus !== "inactivo"); }
 function loanBalance(loan, asOf = todayMx()) {
-  return Math.max(0, loanCapitalBalance(loan) + loanInterestBalance(loan, asOf));
+  return Math.max(0, addMoney(loanCapitalBalance(loan), loanInterestBalance(loan, asOf)));
 }
 
 function loanCapitalBalance(loan) {
-  const paidCapital = state.transactions.filter((transaction) => transaction.prestamo_id === loan.id && transaction.tipo_movimiento === "abono_prestamo" && !transaction.anulado).reduce((total, payment) => total + Number(payment.capital_aplicado || 0), 0);
-  return Math.max(0, Number(loan.capital_original || 0) - paidCapital);
+  const paidCapital = sumMoney(state.transactions.filter((transaction) => transaction.prestamo_id === loan.id && transaction.tipo_movimiento === "abono_prestamo" && !transaction.anulado), (payment) => payment.capital_aplicado);
+  return Math.max(0, addMoney(loan.capital_original || 0, -paidCapital));
 }
 
 function lastLoanPaymentDate(loan) {
@@ -805,26 +890,65 @@ function savingsWeekRange(cycle, date = todayMx()) {
 
 function participantDues(person, cycle = selectedCycle()) {
   const frequency = contactFrequency(person);
-  if (!person || !cycle) return { person, loans: [], loanTotal: 0, interest: 0, savingsPending: false, type: "", frequency };
+  if (!person || !cycle) return { person, loans: [], loanTotal: 0, interest: 0, savingsPending: false, type: "", frequency, daysLate: 0, overdueCount: 0 };
   const loans = openLoans(cycle.id).filter((loan) => loan.participante_id === person.id);
-  const loanTotal = loans.reduce((sum, loan) => sum + loanBalance(loan), 0);
-  const interest = loans.reduce((sum, loan) => sum + loanInterestBalance(loan), 0);
+  const loanTotal = sumMoney(loans, (loan) => loanBalance(loan));
+  const interest = sumMoney(loans, (loan) => loanInterestBalance(loan));
   const today = todayMx();
-  const cadenceDays = frequency === "fortnightly" ? 15 : 7;
-  const cycleStart = cycle.fecha_inicio;
-  const elapsed = Math.max(0, Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${cycleStart}T00:00:00Z`)) / 86400000));
-  const periodIndex = Math.floor(elapsed / cadenceDays);
-  const periodStart = addDays(cycleStart, periodIndex * cadenceDays);
-  const periodEnd = [addDays(periodStart, cadenceDays - 1), cycle.fecha_fin].sort()[0];
-  const savingsRecorded = person.tipo === "socio" && state.transactions.some((tx) =>
-    tx.ciclo_id === cycle.id && tx.participante_id === person.id && tx.tipo_movimiento === "ahorro_semanal"
-    && !tx.anulado && tx.fecha_operacion >= periodStart && tx.fecha_operacion <= today
-  );
-  const savingsPending = person.tipo === "socio" && cycle.activo && today >= cycleStart
-    && today <= cycle.fecha_fin && today <= periodEnd && !savingsRecorded;
+  const contribution = person.tipo === "socio" && cycle.activo && today >= cycle.fecha_inicio && today <= cycle.fecha_fin
+    ? contributionPeriods(person, cycle, today) : { period: null, overdueCount: 0 };
+  const savingsPending = Boolean(contribution.period);
+  const periodStart = contribution.period?.start || null;
+  const periodEnd = contribution.period?.end || null;
+  const daysLate = periodEnd && periodEnd < today ? dayDifference(today, periodEnd) : 0;
   const hasLoan = loanTotal > 0.01;
   const type = savingsPending && hasLoan ? "Caja y réditos" : savingsPending ? "Caja de ahorro" : hasLoan ? "Réditos" : "";
-  return { person, loans, loanTotal, interest, savingsPending, type, week: { start: periodStart, end: periodEnd }, frequency };
+  return { person, loans, loanTotal, interest, savingsPending, type, week: { start: periodStart, end: periodEnd }, daysLate, overdueCount: contribution.overdueCount, frequency };
+}
+
+function contributionPeriods(person, cycle, today = todayMx()) {
+  if (!person || person.tipo !== "socio" || !cycle) return { period: null, overdueCount: 0 };
+  const effectiveDate = person.frecuencia_efectiva_desde || cycle.fecha_inicio;
+  const anchor = effectiveDate > cycle.fecha_inicio ? effectiveDate : cycle.fecha_inicio;
+  if (anchor > cycle.fecha_fin) return { period: null, overdueCount: 0 };
+  const periods = [];
+  const addPeriod = (start, end) => {
+    if (start > cycle.fecha_fin || start > end) return;
+    const boundedEnd = end > cycle.fecha_fin ? cycle.fecha_fin : end;
+    const paid = state.transactions.some((tx) => tx.ciclo_id === cycle.id && tx.participante_id === person.id
+      && tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado
+      && tx.fecha_operacion >= start && tx.fecha_operacion <= boundedEnd);
+    periods.push({ start, end: boundedEnd, paid });
+  };
+
+  if (contactFrequency(person) === "fortnightly") {
+    const [startYear, startMonth] = anchor.slice(0, 7).split("-").map(Number);
+    const [endYear, endMonth] = cycle.fecha_fin.slice(0, 7).split("-").map(Number);
+    const firstMonth = startYear * 12 + startMonth - 1;
+    const lastMonth = endYear * 12 + endMonth - 1;
+    for (let index = firstMonth; index <= lastMonth; index += 1) {
+      const year = Math.floor(index / 12);
+      const month = index % 12 + 1;
+      const ym = `${year}-${String(month).padStart(2, "0")}`;
+      const firstStart = anchor > `${ym}-01` ? anchor : `${ym}-01`;
+      const secondStart = anchor > `${ym}-16` ? anchor : `${ym}-16`;
+      addPeriod(firstStart, `${ym}-15`);
+      addPeriod(secondStart, monthLastDay(`${ym}-01`));
+    }
+  } else {
+    let start = anchor;
+    let end = addDays(start, 7);
+    // A weekly cut lands seven days after the period opens, matching Saturday-to-Saturday seasons.
+    while (start <= cycle.fecha_fin) {
+      addPeriod(start, end);
+      start = addDays(end, 1);
+      end = addDays(end, 7);
+    }
+  }
+
+  const overdue = periods.filter((period) => !period.paid && period.end < today);
+  const current = periods.find((period) => !period.paid && period.start <= today && today <= period.end);
+  return { period: overdue[0] || current || null, overdueCount: overdue.length };
 }
 
 function collectablePeople(cycle = selectedCycle()) {
@@ -842,8 +966,8 @@ function contactCalendar(person, cycle) {
     const start = saturday === cycle.fecha_inicio ? cycle.fecha_inicio : addDays(saturday, -6);
     const contributions = state.transactions.filter((tx) => tx.ciclo_id === cycle.id && tx.participante_id === person.id && tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado && tx.fecha_operacion >= start && tx.fecha_operacion <= saturday);
     const loanPayments = state.transactions.filter((tx) => tx.ciclo_id === cycle.id && tx.participante_id === person.id && tx.tipo_movimiento === "abono_prestamo" && !tx.anulado && tx.fecha_operacion >= start && tx.fecha_operacion <= saturday);
-    const amount = contributions.reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
-    const loanAmount = loanPayments.reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+    const amount = sumMoney(contributions, (tx) => tx.monto);
+    const loanAmount = sumMoney(loanPayments, (tx) => tx.monto);
     const marked = missedWeek(person.id, saturday);
     const classes = [amount > 0 ? "week-savings" : "", loanAmount > 0 ? "week-loan" : "", marked && amount <= 0 ? "week-missed" : ""].filter(Boolean).join(" ");
     weeks.push(`<button class="mini-week ${classes}" data-action="calendar-week" data-cycle="${h(cycle.id)}" data-saturday="${saturday}" title="${dateText(saturday)} · Caja ${money(amount)} · Préstamos ${money(loanAmount)}"><span>${new Date(`${saturday}T12:00:00Z`).getUTCDate()}</span></button>`);
@@ -927,14 +1051,15 @@ function renderQueueEntry(item) {
 }
 
 function renderShell() {
-  if ((!state.session || !state.user) && !state.isDemo) return;
-  if (!state.isDemo && state.user.user_metadata?.must_change_password === true) { renderPasswordChange(); return; }
+  if ((!state.session || !state.user || !state.accessConfirmed) && !state.isDemo) return;
+  if (!state.isDemo && state.mustChangePassword) { renderPasswordChange(); return; }
   authScreen.classList.add("hidden");
   appScreen.classList.remove("hidden");
   const navItems = [["inicio", "Resumen", "home"], ["alertas", "Pendientes", "bell"], ["prestamos", "Préstamos", "wallet"], ["personas", "Contactos", "people"]];
   const pending = queueCount();
   const alerts = alertCount();
   const greetingName = h(firstName() || "bienvenido");
+  const lastRefreshLabel = state.refreshAt ? new Intl.DateTimeFormat("es-MX", { dateStyle: "medium", timeStyle: "short" }).format(new Date(state.refreshAt)) : "";
   const headerAction = state.view === "personas"
     ? `<button data-action="toggle-person-form" class="btn-primary header-add">${icon("plus", 17)} ${state.showPersonForm ? "Cancelar" : "Agregar"}</button>`
     : state.view === "prestamos"
@@ -963,7 +1088,7 @@ function renderShell() {
     <div class="mx-auto min-h-[calc(100vh-66px)] max-w-4xl">
       <main class="min-w-0 px-4 pb-28 pt-4 sm:px-6 sm:pt-6">
         ${state.view !== "inicio" ? `<div class="mb-4 flex items-center justify-between gap-3"><h1 class="text-xl font-extrabold text-forest-900 sm:text-2xl">${viewNames[state.view]}</h1>${state.view !== "personas" && !isOnline() ? `<span class="badge badge-amber">Sin conexión</span>` : ""}</div>` : ""}
-        ${!isOnline() && state.view !== "inicio" ? `<div class="info-banner mb-4">Sin internet. Los movimientos se guardan en este teléfono y se enviarán cuando vuelva la conexión.</div>` : ""}
+        ${!isOnline() ? `<div class="info-banner mb-4" role="status">Sin internet. Los datos de la caja pueden estar desactualizados${lastRefreshLabel ? `; última actualización ${h(lastRefreshLabel)}` : ""}. Los movimientos se guardan en este teléfono y se enviarán cuando vuelva la conexión.</div>` : ""}
         ${state.isDemo ? `<div class="demo-ribbon" role="status">MODO SIMULACIÓN · Datos de prueba <button class="btn-quiet" data-action="reset-demo">Reiniciar datos</button></div>` : pending && state.view !== "inicio" ? `<div class="info-banner mb-4 flex flex-wrap items-center justify-between gap-2"><p><strong>${pending} movimiento${pending === 1 ? "" : "s"}</strong> guardado${pending === 1 ? "" : "s"} en este teléfono.${blockedQueueCount() ? ` ${blockedQueueCount()} necesita${blockedQueueCount() === 1 ? "" : "n"} revisión.` : ""}</p><button data-action="sync" class="btn-secondary px-3 py-2" ${!isOnline() || state.syncing ? "disabled" : ""}>${icon("refresh", 16)} Enviar</button></div>` : ""}
         <section id="view-content">${renderView()}</section>
       </main>
@@ -999,10 +1124,10 @@ function renderDashboard() {
   const cycle = selectedCycle();
   const gains = state.gains.find((item) => item.ciclo_id === cycle?.id);
   const liveLoans = openLoans(cycle?.id);
-  const loaned = liveLoans.reduce((sum, loan) => sum + loanCapitalBalance(loan), 0);
-  const interestLeft = liveLoans.reduce((sum, loan) => sum + loanInterestBalance(loan), 0);
+  const loaned = sumMoney(liveLoans, (loan) => loanCapitalBalance(loan));
+  const interestLeft = sumMoney(liveLoans, (loan) => loanInterestBalance(loan));
   const available = Number(state.liquidity?.liquidez_total || 0);
-  const generalTotal = available + loaned;
+  const generalTotal = addMoney(available, loaned);
   const loanPercent = generalTotal > 0 ? (loaned / generalTotal) * 100 : 0;
   const availablePercent = Math.max(0, 100 - loanPercent);
   const gainsValue = Number(gains?.utilidad_neta || 0);
@@ -1033,7 +1158,10 @@ function renderAlerts() {
     const lateDays = due.loans.reduce((max, loan) => Math.max(max, Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${loan.fecha_vencimiento}T00:00:00Z`)) / 86400000)), 0);
     const loanStatus = due.loanTotal > 0.01 ? (lateDays > 0 ? `${lateDays} día${lateDays === 1 ? "" : "s"} de retraso` : due.loans.some((loan) => loan.fecha_vencimiento === today) ? "Vence hoy" : "Préstamo por pagar") : "";
     const badge = due.type === "Caja y réditos" ? "badge-both" : due.type === "Caja de ahorro" ? "badge-green" : "badge-amber";
-    return `<article class="due-card"><div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0"><h3 class="text-lg font-extrabold">${h(due.person.nombre)}</h3><span class="badge ${badge} mt-2">${due.type}</span><span class="badge badge-gray ml-2 mt-2">${frequencyLabel(due.person)}</span></div>${lateDays > 0 && due.loanTotal > 0.01 ? `<span class="badge badge-red">Atrasado</span>` : ""}</div><div class="due-detail mt-4">${due.savingsPending ? `<p><strong>Aportación pendiente:</strong> corresponde al periodo ${dateText(due.week.start)}–${dateText(due.week.end)}.</p>` : ""}${due.loanTotal > 0.01 ? `<p><strong>Préstamos por cobrar:</strong> ${money(due.loanTotal)}${loanStatus ? ` · ${loanStatus}` : ""}</p><p><strong>Réditos pendientes:</strong> ${money(due.interest)}</p>` : ""}</div><div class="mt-4 flex flex-wrap gap-2"><button class="btn-secondary" data-action="remind-whatsapp" data-person="${h(due.person.id)}">${icon("message", 17)} Recordar por WhatsApp</button><button class="btn-primary" data-action="collect-person" data-person="${h(due.person.id)}">${due.savingsPending && due.loanTotal <= 0.01 ? "Anotar ahorro" : "Cobrar"}</button></div></article>`;
+    const contributionLate = due.savingsPending && due.daysLate > 0
+      ? `${due.overdueCount} corte${due.overdueCount === 1 ? "" : "s"} pendiente${due.overdueCount === 1 ? "" : "s"} · ${due.daysLate} día${due.daysLate === 1 ? "" : "s"} de retraso`
+      : "";
+    return `<article class="due-card"><div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0"><h3 class="text-lg font-extrabold">${h(due.person.nombre)}</h3><span class="badge ${badge} mt-2">${due.type}</span><span class="badge badge-gray ml-2 mt-2">${frequencyLabel(due.person)}</span></div>${lateDays > 0 && due.loanTotal > 0.01 || contributionLate ? `<span class="badge badge-red">${contributionLate || "Atrasado"}</span>` : ""}</div><div class="due-detail mt-4">${due.savingsPending ? `<p><strong>Aportación pendiente:</strong> ${contributionLate ? `${contributionLate}; corte ${dateText(due.week.end)}` : `corresponde al corte ${dateText(due.week.end)}`}.</p>` : ""}${due.loanTotal > 0.01 ? `<p><strong>Préstamos por cobrar:</strong> ${money(due.loanTotal)}${loanStatus ? ` · ${loanStatus}` : ""}</p><p><strong>Réditos pendientes:</strong> ${money(due.interest)}</p>` : ""}</div><div class="mt-4 flex flex-wrap gap-2"><button class="btn-secondary" data-action="remind-whatsapp" data-person="${h(due.person.id)}">${icon("message", 17)} Recordar por WhatsApp</button><button class="btn-primary" data-action="collect-person" data-person="${h(due.person.id)}">${due.savingsPending && due.loanTotal <= 0.01 ? "Anotar ahorro" : "Cobrar"}</button></div></article>`;
   }).join("");
   const blocked = state.pending.filter((item) => item.status === "blocked");
   return `<div class="space-y-4"><section class="section-intro"><p>Solo aparecen aportaciones que corresponden al periodo actual y aún no se han registrado, además de los préstamos pendientes.</p>${cycle ? `<span>La frecuencia de cada socio define el periodo vigente.</span>` : ""}</section>${cards || `<section class="empty-season"><h2>Todo al día</h2><p>No hay recordatorios ni préstamos por cobrar.</p></section>`}${blocked.length ? `<section class="attention-card"><div class="flex items-start justify-between gap-3"><div><h2 class="font-extrabold">Movimientos rechazados</h2><p class="mt-1 text-sm">${blocked.length} movimiento${blocked.length === 1 ? "" : "s"} necesita${blocked.length === 1 ? "" : "n"} revisión. Abre cada aviso para corregirlo o descartarlo; los demás siguen sincronizándose.</p></div><span class="badge badge-red">${blocked.length}</span></div><div class="mt-4 space-y-3">${blocked.map(renderQueueEntry).join("")}</div></section>` : ""}${state.pending.some((item) => item.status === "pending") ? `<section class="card"><div class="flex items-center justify-between gap-3"><div><h2 class="font-extrabold">Guardados en este teléfono</h2><p class="mt-1 text-sm text-slate-500">Se enviarán con el mismo folio al recuperar la conexión.</p></div><button data-action="sync" class="btn-secondary" ${!isOnline() || state.syncing ? "disabled" : ""}>Enviar ahora</button></div>${state.pending.filter((item) => item.status === "pending").map(renderQueueEntry).join("")}</section>` : ""}</div>`;
@@ -1062,7 +1190,7 @@ function renderMovementForm() {
           <label class="field-label hidden sm:col-span-2" id="movement-loan-wrap">Préstamo<select class="field" name="loan_id" id="movement-loan"><option value="">Elige un préstamo</option>${loanChoices}</select></label>
           <label class="field-label">Monto<input class="field" name="amount" inputmode="decimal" type="number" min="0.01" max="${MAX_DB_AMOUNT}" step="0.01" required placeholder="0.00" /></label>
           <label class="field-label">Forma de pago<select class="field" name="method" required><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option></select></label>
-          <label class="field-label">Fecha (sábado)<input class="field" name="date" type="date" max="${todayMx()}" value="${lastSaturdayOnOrBefore()}" required /></label>
+          <label class="field-label"><span id="movement-date-label">Fecha (sábado)</span><input class="field" id="movement-date" name="date" type="date" max="${todayMx()}" value="${lastSaturdayOnOrBefore()}" required /></label>
           <label class="field-label">Nota (opcional)<input class="field" name="note" maxlength="1000" placeholder="Un detalle breve" /></label>
           <div class="sm:col-span-2"><p id="movement-hint" class="text-xs leading-5 text-slate-500">${cycle ? `Caja: ${h(cycle.nombre)}. El registro debe quedar en un sábado abierto.` : "Prepara una caja y agrega un contacto antes de anotar movimientos."}</p><button class="btn-primary mt-4 w-full sm:w-auto" type="submit" ${!cycle || !activePeople().length || state.syncing ? "disabled" : ""}>Guardar movimiento</button><button class="btn-quiet mt-4 sm:ml-2" type="button" data-action="show-statement">Volver al estado de cuenta</button></div>
         </form>
@@ -1079,11 +1207,11 @@ function renderStatement(cycle) {
   const allRows = state.transactions.filter((tx) => tx.ciclo_id === cycle?.id && (!state.statementPersonId || tx.participante_id === state.statementPersonId));
   const month = state.selectedStatementMonth;
   const rows = month ? allRows.filter((tx) => String(tx.fecha_operacion).startsWith(month)) : allRows;
-  const savings = rows.filter((tx) => tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado).reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
-  const loansGiven = rows.filter((tx) => tx.tipo_movimiento === "desembolso_prestamo" && !tx.anulado).reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
-  const payments = rows.filter((tx) => tx.tipo_movimiento === "abono_prestamo" && !tx.anulado).reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+  const savings = sumMoney(rows.filter((tx) => tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado), (tx) => tx.monto);
+  const loansGiven = sumMoney(rows.filter((tx) => tx.tipo_movimiento === "desembolso_prestamo" && !tx.anulado), (tx) => tx.monto);
+  const payments = sumMoney(rows.filter((tx) => tx.tipo_movimiento === "abono_prestamo" && !tx.anulado), (tx) => tx.monto);
   const months = [...new Set(allRows.map((tx) => String(tx.fecha_operacion).slice(0, 7)))].sort().reverse();
-  return `<div class="space-y-5"><section class="card"><div class="flex flex-wrap items-start justify-between gap-3"><div><h2 class="text-lg font-extrabold">Estado de cuenta</h2><p class="mt-1 text-sm text-slate-500">${state.statementPersonId ? `Movimientos de ${h(participantName(state.statementPersonId))}.` : "Movimientos más recientes primero."}</p></div><div class="flex flex-wrap gap-2">${state.statementPersonId ? '<button class="btn-secondary" data-action="clear-person-statement">Ver todos</button>' : ""}${state.isDemo ? "" : '<button class="btn-primary" data-action="new-movement">Anotar movimiento</button>'}</div></div><div class="mt-4 grid gap-3 sm:grid-cols-3"><div class="rounded-xl bg-teal-50 p-3"><p class="text-sm text-slate-600">Ahorros recibidos</p><p class="mt-1 text-lg font-extrabold">${money(savings)}</p></div><div class="rounded-xl bg-blue-50 p-3"><p class="text-sm text-slate-600">Préstamos entregados</p><p class="mt-1 text-lg font-extrabold">${money(loansGiven)}</p></div><div class="rounded-xl bg-slate-50 p-3"><p class="text-sm text-slate-600">Abonos cobrados</p><p class="mt-1 text-lg font-extrabold">${money(payments)}</p></div></div><div class="mt-4 flex flex-wrap items-end gap-3"><label class="field-label min-w-[180px]">Consultar por mes<select id="statement-month" class="field"><option value="">Todos los meses</option>${months.map((value) => `<option value="${value}" ${value === month ? "selected" : ""}>${new Intl.DateTimeFormat("es-MX", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(`${value}-01T12:00:00Z`))}</option>`).join("")}</select></label><p class="pb-3 text-sm text-slate-500">${month ? `Total registrado: <strong class="text-ink">${money(rows.reduce((sum, tx) => sum + Number(tx.monto || 0), 0))}</strong>` : `${rows.length} movimiento${rows.length === 1 ? "" : "s"}`}</p></div></section><section class="card">${renderTransactionsTable(rows, true)}</section>${state.pending.length ? `<section class="card"><div class="flex items-center justify-between gap-3"><div><h2 class="font-extrabold">Pendientes guardados</h2><p class="mt-1 text-sm text-slate-500">Si uno se rechaza, los demás se sincronizan por separado.</p></div><button class="btn-secondary" data-action="sync" ${!isOnline() || state.syncing ? "disabled" : ""}>Sincronizar</button></div><div class="mt-4 space-y-3">${state.pending.map(renderQueueEntry).join("")}</div></section>` : ""}<section class="card"><h3 class="font-extrabold">Historial de temporadas</h3><p class="mt-2 text-sm text-slate-600">Consulta las cajas anteriores desde tu menú.</p><button class="btn-secondary mt-3" data-action="navigate" data-view="temporadas">Ver historial de cajas</button></section></div>`;
+  return `<div class="space-y-5"><section class="card"><div class="flex flex-wrap items-start justify-between gap-3"><div><h2 class="text-lg font-extrabold">Estado de cuenta</h2><p class="mt-1 text-sm text-slate-500">${state.statementPersonId ? `Movimientos de ${h(participantName(state.statementPersonId))}.` : "Movimientos más recientes primero."}</p></div><div class="flex flex-wrap gap-2">${state.statementPersonId ? '<button class="btn-secondary" data-action="clear-person-statement">Ver todos</button>' : ""}${state.isDemo ? "" : '<button class="btn-primary" data-action="new-movement">Anotar movimiento</button>'}</div></div><div class="mt-4 grid gap-3 sm:grid-cols-3"><div class="rounded-xl bg-teal-50 p-3"><p class="text-sm text-slate-600">Ahorros recibidos</p><p class="mt-1 text-lg font-extrabold">${money(savings)}</p></div><div class="rounded-xl bg-blue-50 p-3"><p class="text-sm text-slate-600">Préstamos entregados</p><p class="mt-1 text-lg font-extrabold">${money(loansGiven)}</p></div><div class="rounded-xl bg-slate-50 p-3"><p class="text-sm text-slate-600">Abonos cobrados</p><p class="mt-1 text-lg font-extrabold">${money(payments)}</p></div></div><div class="mt-4 flex flex-wrap items-end gap-3"><label class="field-label min-w-[180px]">Consultar por mes<select id="statement-month" class="field"><option value="">Todos los meses</option>${months.map((value) => `<option value="${value}" ${value === month ? "selected" : ""}>${new Intl.DateTimeFormat("es-MX", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(`${value}-01T12:00:00Z`))}</option>`).join("")}</select></label><p class="pb-3 text-sm text-slate-500">${month ? `Total registrado: <strong class="text-ink">${money(sumMoney(rows, (tx) => tx.monto))}</strong>` : `${rows.length} movimiento${rows.length === 1 ? "" : "s"}`}</p></div></section><section class="card">${renderTransactionsTable(rows, true)}</section>${state.pending.length ? `<section class="card"><div class="flex items-center justify-between gap-3"><div><h2 class="font-extrabold">Pendientes guardados</h2><p class="mt-1 text-sm text-slate-500">Si uno se rechaza, los demás se sincronizan por separado.</p></div><button class="btn-secondary" data-action="sync" ${!isOnline() || state.syncing ? "disabled" : ""}>Sincronizar</button></div><div class="mt-4 space-y-3">${state.pending.map(renderQueueEntry).join("")}</div></section>` : ""}<section class="card"><h3 class="font-extrabold">Historial de temporadas</h3><p class="mt-2 text-sm text-slate-600">Consulta las cajas anteriores desde tu menú.</p><button class="btn-secondary mt-3" data-action="navigate" data-view="temporadas">Ver historial de cajas</button></section></div>`;
 }
 
 function calendarWeeks(cycle) {
@@ -1098,9 +1226,9 @@ function calendarWeeks(cycle) {
     const loanPayments = rows.filter((tx) => tx.tipo_movimiento === "abono_prestamo");
     weeks.push({
       cycle, index, saturday, start, rows,
-      savingsTotal: savings.reduce((sum, tx) => sum + Number(tx.monto || 0), 0),
-      loanTotal: loanPayments.reduce((sum, tx) => sum + Number(tx.monto || 0), 0),
-      interestTotal: loanPayments.reduce((sum, tx) => sum + Number(tx.interes_aplicado || 0), 0)
+      savingsTotal: sumMoney(savings, (tx) => tx.monto),
+      loanTotal: sumMoney(loanPayments, (tx) => tx.monto),
+      interestTotal: sumMoney(loanPayments, (tx) => tx.interes_aplicado)
     });
   }
   return weeks;
@@ -1112,9 +1240,9 @@ function renderCalendarWeekDetail(week) {
   for (const tx of week.rows) {
     if (!tx.participante_id) continue;
     const row = grouped.get(tx.participante_id) || { name: participantName(tx.participante_id), total: 0, savings: 0, loan: 0 };
-    row.total += Number(tx.monto || 0);
-    if (tx.tipo_movimiento === "ahorro_semanal") row.savings += Number(tx.monto || 0);
-    if (tx.tipo_movimiento === "abono_prestamo") row.loan += Number(tx.monto || 0);
+    row.total = addMoney(row.total, tx.monto || 0);
+    if (tx.tipo_movimiento === "ahorro_semanal") row.savings = addMoney(row.savings, tx.monto || 0);
+    if (tx.tipo_movimiento === "abono_prestamo") row.loan = addMoney(row.loan, tx.monto || 0);
     grouped.set(tx.participante_id, row);
   }
   const rows = [...grouped.entries()].sort((a, b) => a[1].name.localeCompare(b[1].name, "es"));
@@ -1123,7 +1251,7 @@ function renderCalendarWeekDetail(week) {
     return `<div class="movement-row"><div class="min-w-0"><p class="truncate font-bold">${h(row.name)}</p><p class="mt-1 text-xs text-slate-500">Caja ${money(row.savings)} · Préstamo ${money(row.loan)}</p></div><div class="flex shrink-0 items-center gap-2"><strong>${money(row.total)}</strong>${week.cycle.activo ? `<button class="btn-quiet" data-action="calendar-collect" data-person="${h(person.id)}" data-saturday="${week.saturday}">Anotar</button>` : ""}</div></div>`;
   }).join("");
   const canRegister = week.cycle.activo && week.saturday <= todayMx();
-  const totalIn = week.savingsTotal + week.loanTotal;
+  const totalIn = addMoney(week.savingsTotal, week.loanTotal);
   return `<section class="card"><div class="flex flex-wrap items-start justify-between gap-3"><div><p class="eyebrow">Semana #${week.index}</p><h2 class="mt-1 text-lg font-extrabold">${dateText(week.start)} – ${dateText(week.saturday)}</h2><p class="mt-1 text-sm text-slate-500">${h(cycleName(week.cycle))}</p></div>${canRegister ? `<button class="btn-primary" data-action="calendar-collect" data-saturday="${week.saturday}">${icon("plus", 17)} Registrar pago</button>` : `<span class="badge badge-gray">Solo consulta</span>`}</div><div class="calendar-totals mt-4"><div><span>Entró por ahorro</span><strong>${money(week.savingsTotal)}</strong></div><div><span>Entró por préstamos</span><strong>${money(week.loanTotal)}</strong></div><div><span>Réditos cobrados</span><strong>${money(week.interestTotal)}</strong></div><div><span>Total recibido</span><strong>${money(totalIn)}</strong></div></div>${canRegister ? `<div class="calendar-quick-register mt-4"><label class="field-label">Registrar pago de<select class="field" id="calendar-quick-person"><option value="">Elige a una persona</option>${participantOptions("all", "", true)}</select></label><button class="btn-secondary mt-2 w-full" data-action="calendar-collect" data-saturday="${week.saturday}">Abrir registro para este sábado</button></div>` : ""}<h3 class="mt-5 font-extrabold">Personas que pagaron</h3><div class="mt-3 space-y-2">${registerButtons || emptyState("Todavía no hay pagos en esta semana.")}</div><p class="mt-3 text-xs text-slate-500">El total recibido suma ahorros y abonos anotados. Toca “Anotar” para registrar otro pago con la fecha de este sábado.</p></section>`;
 }
 
@@ -1157,19 +1285,46 @@ function renderTransactionsTable(rows, allowCancel = false) {
   }).join("")}</tbody></table></div>`;
 }
 
-function whatsappLink(person, message = null) {
+function requestTextDialog({ title, label, placeholder = "", submitLabel = "Continuar", initialValue = "", inputMode = "text", multiline = false, maxLength = 200 }) {
+  if (typeof HTMLDialogElement === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "mi-caja-native-dialog";
+    const control = multiline
+      ? `<textarea class="field" name="value" maxlength="${maxLength}" rows="4" placeholder="${h(placeholder)}" required>${h(initialValue)}</textarea>`
+      : `<input class="field" name="value" type="text" inputmode="${h(inputMode)}" maxlength="${maxLength}" value="${h(initialValue)}" placeholder="${h(placeholder)}" required />`;
+    dialog.innerHTML = `<form class="mi-caja-dialog-form"><h2>${h(title)}</h2><label class="field-label">${h(label)}${control}</label><div class="flex justify-end gap-2"><button class="btn-secondary" type="button" data-cancel>Cancelar</button><button class="btn-primary" type="submit">${h(submitLabel)}</button></div></form>`;
+    const finish = (value) => { dialog.removeEventListener("close", onClose); dialog.close(); dialog.remove(); resolve(value); };
+    const onClose = () => { dialog.remove(); resolve(null); };
+    dialog.addEventListener("close", onClose, { once: true });
+    dialog.querySelector("form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = String(new FormData(event.currentTarget).get("value") || "").trim();
+      if (value) finish(value);
+    });
+    dialog.querySelector("[data-cancel]").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); dialog.close(); });
+    document.body.append(dialog);
+    dialog.showModal();
+    dialog.querySelector("[name=value]")?.focus();
+  });
+}
+
+async function whatsappLink(person, message = null) {
   let phone = state.contactPhones[person.id] || "";
   if (!phone) {
-    const entered = window.prompt(`Escribe el número de WhatsApp de ${person.nombre}, con lada de país (solo números).`);
+    const entered = await requestTextDialog({ title: "Agregar teléfono", label: `WhatsApp de ${person.nombre}`, placeholder: "Ejemplo: 5215512345678", inputMode: "tel", submitLabel: "Abrir WhatsApp", maxLength: 20 });
     if (!entered) return;
     phone = entered.replace(/\D/g, "");
     if (phone.length < 10 || phone.length > 15) { toast("Escribe un número con lada de país, por ejemplo 5215512345678.", "error"); return; }
-    saveContactPhone(person.id, phone).then((saved) => toast(saved ? "Teléfono guardado en este dispositivo." : "No se pudo guardar el teléfono en este dispositivo.", saved ? "success" : "error"));
+    const saved = await saveContactPhone(person.id, phone);
+    toast(saved ? "Teléfono guardado en este dispositivo." : "No se pudo guardar el teléfono en este dispositivo.", saved ? "success" : "error");
   }
   const body = message || `Hola, ${person.nombre}.`;
   const url = `https://wa.me/${phone}?text=${encodeURIComponent(body)}`;
-  const popup = window.open(url, "_blank", "noopener,noreferrer");
-  if (!popup) window.location.href = url;
+  // Browsers return null for noopener windows even when the tab opens. Never
+  // use that return value to navigate away from the current app.
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 
 function dueReminderMessage(person) {
@@ -1182,9 +1337,9 @@ function dueReminderMessage(person) {
 
 function whatsappTemplates(person) {
   const transactions = state.transactions.filter((tx) => tx.participante_id === person.id && !tx.anulado);
-  const savings = transactions.filter((tx) => tx.tipo_movimiento === "ahorro_semanal").reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+  const savings = sumMoney(transactions.filter((tx) => tx.tipo_movimiento === "ahorro_semanal"), (tx) => tx.monto);
   const activeLoans = state.loans.filter((loan) => loan.participante_id === person.id && loan.estado === "activo");
-  const debt = activeLoans.reduce((sum, loan) => sum + loanBalance(loan), 0);
+  const debt = sumMoney(activeLoans, (loan) => loanBalance(loan));
   return [
     { title: "Saludo", text: `Hola, ${person.nombre} 😊\n\nEspero que estés muy bien. Te mando un saludo y quedo al pendiente. ¡Que tengas un excelente día!` },
     { title: "Aviso general", text: `Hola, ${person.nombre} 😊\n\nTe escribo para compartirte un aviso de la caja. Cuando tengas oportunidad, por favor comunícate conmigo. ¡Gracias!` },
@@ -1236,8 +1391,8 @@ function renderPersonalCalendar() {
     for (let day = 1; day <= days; day += 1) {
       const date = `${month}-${String(day).padStart(2, "0")}`;
       const transactions = byDate.get(date) || [];
-      const savings = transactions.filter((tx) => tx.tipo_movimiento === "ahorro_semanal").reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
-      const loanPayment = transactions.filter((tx) => tx.tipo_movimiento === "abono_prestamo").reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+      const savings = sumMoney(transactions.filter((tx) => tx.tipo_movimiento === "ahorro_semanal"), (tx) => tx.monto);
+      const loanPayment = sumMoney(transactions.filter((tx) => tx.tipo_movimiento === "abono_prestamo"), (tx) => tx.monto);
       const tone = savings && loanPayment ? "mixed" : savings ? "savings" : loanPayment ? "loan" : "";
       const title = transactions.length ? `${dateText(date)} · Caja ${money(savings)} · Préstamos ${money(loanPayment)}` : dateText(date);
       cells.push(`<span class="contact-calendar-day ${tone}" title="${h(title)}"><strong>${day}</strong>${transactions.length ? `<small>${money(savings + loanPayment)}</small>` : ""}</span>`);
@@ -1246,8 +1401,8 @@ function renderPersonalCalendar() {
     return `<article class="contact-calendar-month"><h3>${h(label)}</h3><div class="contact-calendar-grid">${["D", "L", "M", "M", "J", "V", "S"].map((day) => `<span class="contact-calendar-weekday">${day}</span>`).join("")}${cells.join("")}</div></article>`;
   }).join("");
   const totals = history.reduce((result, tx) => {
-    if (tx.tipo_movimiento === "ahorro_semanal") result.savings += Number(tx.monto || 0);
-    else result.loans += Number(tx.monto || 0);
+    if (tx.tipo_movimiento === "ahorro_semanal") result.savings = addMoney(result.savings, tx.monto || 0);
+    else result.loans = addMoney(result.loans, tx.monto || 0);
     return result;
   }, { savings: 0, loans: 0 });
   return `<div class="space-y-4"><section class="card"><button class="btn-quiet" data-action="calendar-contact-back">${icon("arrow", 17)} Volver a Contactos</button><div class="mt-3"><p class="eyebrow">Aportaciones y pagos</p><h2 class="text-2xl font-extrabold">${h(person.nombre)}</h2><p class="mt-1 text-sm text-slate-500">Fechas registradas durante toda la historia de esta caja y sus temporadas anteriores.</p></div><div class="calendar-legend mt-4"><span><i class="legend-dot legend-mint"></i>Aportación a la caja</span><span><i class="legend-dot legend-gold"></i>Pago de préstamo</span></div><div class="calendar-totals mt-4"><div><span>Aportaciones</span><strong>${money(totals.savings)}</strong></div><div><span>Pagos de préstamos</span><strong>${money(totals.loans)}</strong></div></div></section>${history.length ? `<section class="contact-calendar-list">${calendars}</section>` : `<section class="empty-season"><h2>Sin fechas registradas</h2><p>Cuando se anote una aportación o un pago de préstamo, aparecerá aquí.</p></section>`}${history.length ? `<section class="card"><h3 class="font-extrabold">Movimientos marcados</h3><div class="mt-3 space-y-2">${history.map((tx) => `<div class="movement-row"><div><p class="font-semibold">${h(movementLabels[tx.tipo_movimiento] || tx.tipo_movimiento)}</p><p class="mt-1 text-sm text-slate-500">${dateText(tx.fecha_operacion)} · ${h(cycleName(state.cycles.find((cycle) => cycle.id === tx.ciclo_id)))}</p></div><strong>${money(tx.monto)}</strong></div>`).join("")}</div></section>` : ""}</div>`;
@@ -1352,10 +1507,10 @@ async function saveCollection(form) {
   const loanPayment = moneyInputValue(data.get("loan_amount"));
   const interest = loan ? loanInterestBalance(loan, date) : 0;
   if (!person) { toast("El contacto ya no está disponible. Actualiza la información e intenta otra vez.", "error"); return; }
-  if (!Number.isFinite(savings) || savings < 0 || savings > MAX_DB_AMOUNT || Math.round(savings * 100) !== savings * 100) { toast("Revisa la cantidad del ahorro; puede quedar en blanco o ser mayor que cero con hasta dos decimales.", "error"); return; }
+  if (!Number.isFinite(savings) || savings < 0 || savings > MAX_DB_AMOUNT) { toast("Revisa la cantidad del ahorro; puede quedar en blanco o ser mayor que cero con hasta dos decimales.", "error"); return; }
   if (savings > 0 && (person.tipo !== "socio" || person.estatus !== "activo")) { toast("Solo un socio activo puede aportar ahorro a la caja.", "error"); return; }
   if (loanPayment > 0 && !loan) { toast("Elige uno de los préstamos activos de esta persona.", "error"); return; }
-  if (loanPayment > 0 && (!Number.isFinite(loanPayment) || loanPayment > loanBalance(loan, date) || Math.round(loanPayment * 100) !== loanPayment * 100)) { toast("El pago debe ser mayor que cero y no superar el saldo pendiente del préstamo.", "error"); return; }
+  if (loanPayment > 0 && (!Number.isFinite(loanPayment) || loanPayment > loanBalance(loan, date))) { toast("El pago debe ser mayor que cero y no superar el saldo pendiente del préstamo.", "error"); return; }
   if (loanPayment > 0 && !isSaturday(date)) { toast("El ahorro se puede anotar cualquier día. Los abonos de préstamo se registran en sábado; abre el calendario y elige uno.", "error"); return; }
   if (loanPayment > 0 && date < lastLoanPaymentDate(loan)) { toast(`Ese préstamo ya tiene un abono posterior (${dateText(lastLoanPaymentDate(loan))}). Elige una fecha posterior para conservar el orden de los réditos.`, "error"); return; }
   if (savings <= 0 && loanPayment <= 0) { toast("Escribe la cantidad del ahorro recibido o el pago del préstamo.", "error"); return; }
@@ -1410,7 +1565,7 @@ function renderSeasonManagement() {
   const gain = selected ? state.gains.find((row) => row.ciclo_id === selected.id) : null;
   const pendingForCycle = activeCycle ? state.pending.filter((item) => item.payload.p_ciclo_id === activeCycle.id) : [];
   const unpaidLoans = activeCycle ? openLoans(activeCycle.id) : [];
-  const savingsTotal = activeCycle ? state.transactions.filter((tx) => tx.ciclo_id === activeCycle.id && tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado).reduce((sum, tx) => sum + Number(tx.monto || 0), 0) : 0;
+  const savingsTotal = activeCycle ? sumMoney(state.transactions.filter((tx) => tx.ciclo_id === activeCycle.id && tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado), (tx) => tx.monto) : 0;
   const finalDayReached = activeCycle && activeCycle.fecha_fin <= todayMx();
   const sortedCycles = [...state.cycles].sort((a, b) => String(b.fecha_inicio).localeCompare(String(a.fecha_inicio)));
   const historyRows = sortedCycles.map((row) => {
@@ -1546,6 +1701,8 @@ async function startSession(session) {
   state.isDemo = false;
   state.session = session || null;
   state.user = session?.user || null;
+  state.accessConfirmed = false;
+  state.mustChangePassword = false;
   if (state.passwordRecovery) {
     if (!session?.user) {
       setPasswordRecovery(false);
@@ -1561,10 +1718,28 @@ async function startSession(session) {
     renderLogin();
     return;
   }
-  if (session.user.user_metadata?.must_change_password === true) {
+  if (!isOnline()) {
+    renderLogin("Conéctate a internet para confirmar tu acceso. Después podrás seguir usando la caja sin señal.", session.user.email || "");
+    return;
+  }
+  try {
+    const { data: mustChange, error } = await supabase.rpc("mi_caja_requiere_cambio_contrasena");
+    if (error) throw error;
+    if (transition !== sessionTransition) return;
+    state.mustChangePassword = mustChange === true;
+  } catch (error) {
+    if (transition !== sessionTransition) return;
+    state.mustChangePassword = false;
+    renderLogin(isNetworkError(error)
+      ? "No pudimos confirmar tu acceso porque se perdió internet. Conéctate e inicia sesión de nuevo."
+      : friendlyError(error), session.user.email || "");
+    return;
+  }
+  if (state.mustChangePassword) {
     renderPasswordChange();
     return;
   }
+  state.accessConfirmed = true;
   requestPersistentStorage();
   loadLocalPreferences();
   appScreen.classList.remove("hidden");
@@ -1591,7 +1766,10 @@ async function submitLogin(form) {
   button.disabled = true; button.textContent = "Entrando…";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { renderLogin("Escribe el correo electrónico y la contraseña de tu cuenta.", email); return; }
   setPasswordRecovery(false);
-  const { data: result, error } = await supabase.auth.signInWithPassword({ email, password });
+  let result;
+  let error;
+  try { ({ data: result, error } = await supabase.auth.signInWithPassword({ email, password })); }
+  catch (networkError) { renderLogin(friendlyError(networkError), email); return; }
   if (error) { renderLogin(error.message.toLowerCase().includes("invalid login credentials") ? "El correo o la contraseña no son correctos." : friendlyError(error), email); return; }
   await startSession(result.session);
 }
@@ -1603,16 +1781,17 @@ async function submitPasswordChange(form) {
   const confirm = String(data.get("confirm") || "");
   if (!current) { renderPasswordChange("Escribe tu contraseña temporal actual para confirmar tu identidad."); return; }
   if (password.length < 10) { renderPasswordChange("La contraseña debe tener al menos 10 caracteres."); return; }
+  if (password === current) { renderPasswordChange("La contraseña nueva debe ser distinta de la temporal actual."); return; }
   if (password !== confirm) { renderPasswordChange("Las contraseñas no coinciden."); return; }
   const button = form.querySelector("button[type=submit]");
   button.disabled = true; button.textContent = "Guardando…";
   const verified = await verifyCurrentPassword(current);
   if (!verified) { renderPasswordChange("La contraseña actual no es correcta. Intenta de nuevo."); return; }
-  const metadata = state.user?.user_metadata || {};
-  const { data: result, error } = await supabase.auth.updateUser({ password, data: { ...metadata, must_change_password: false } });
+  const { data: result, error } = await supabase.auth.updateUser({ password });
   if (error) { renderPasswordChange(friendlyError(error)); return; }
   state.user = result.user;
   state.session = { ...state.session, user: result.user };
+  state.mustChangePassword = false;
   toast("Contraseña guardada. Ya puedes usar la aplicación.", "success");
   await startSession(state.session);
 }
@@ -1635,7 +1814,7 @@ async function changeProfilePassword(form) {
   if (current === password) { toast("Elige una contraseña diferente de la actual.", "error"); return; }
   if (password !== confirm) { toast("Las contraseñas nuevas no coinciden.", "error"); return; }
   if (!await verifyCurrentPassword(current)) { toast("La contraseña actual no es correcta. No se hizo ningún cambio.", "error"); return; }
-  const { data: result, error } = await supabase.auth.updateUser({ password, data: state.user?.user_metadata || {} });
+  const { data: result, error } = await supabase.auth.updateUser({ password });
   if (error) { toast(friendlyError(error), "error"); return; }
   state.user = result.user;
   state.session = { ...state.session, user: result.user };
@@ -1668,9 +1847,18 @@ function personForKind(kind) {
   const loan = document.querySelector("#movement-loan");
   const personWrap = document.querySelector("#movement-person-wrap");
   const loanWrap = document.querySelector("#movement-loan-wrap");
+  const dateInput = document.querySelector("#movement-date");
+  const dateLabel = document.querySelector("#movement-date-label");
   const needsPerson = ["ahorro_semanal", "abono_prestamo", "pago_multa"].includes(kind);
   personWrap?.classList.toggle("hidden", !needsPerson);
   loanWrap?.classList.toggle("hidden", kind !== "abono_prestamo");
+  if (kind === "ahorro_semanal") {
+    if (dateLabel) dateLabel.textContent = "Fecha de aportación (cualquier día)";
+    if (dateInput) dateInput.value = todayMx();
+  } else {
+    if (dateLabel) dateLabel.textContent = "Fecha (sábado)";
+    if (dateInput) dateInput.value = lastSaturdayOnOrBefore();
+  }
   if (!needsPerson && person) person.value = "";
   if (kind === "ahorro_semanal" && person) person.innerHTML = `<option value="">Elige a un socio</option>${participantOptions("socio", "", true)}`;
   else if (person) person.innerHTML = `<option value="">Elige a una persona</option>${participantOptions()}`;
@@ -1685,14 +1873,16 @@ async function saveMovement(form) {
   const cycle = selectedCycle();
   const kind = String(data.get("kind"));
   const date = String(data.get("date"));
-  const amount = Number(data.get("amount"));
+  const amount = moneyInputValue(data.get("amount"));
   const method = String(data.get("method"));
   const note = String(data.get("note") || "").trim() || null;
   let participantId = String(data.get("participant_id") || "") || null;
   let loanId = String(data.get("loan_id") || "") || null;
-  const validation = validateSaturdayAndCycle(date, cycle, "La fecha del movimiento");
+  const validation = kind === "ahorro_semanal"
+    ? validateIncomeDate(date, cycle)
+    : validateSaturdayAndCycle(date, cycle, "La fecha del movimiento");
   if (validation) { toast(validation, "error"); return; }
-  if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_DB_AMOUNT || Math.round(amount * 100) !== amount * 100) { toast("Escribe un monto mayor a cero, dentro del límite permitido y con máximo dos decimales.", "error"); return; }
+  if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_DB_AMOUNT) { toast("Escribe un monto mayor a cero, dentro del límite permitido y con máximo dos decimales.", "error"); return; }
   if (note && note.length > 1000) { toast("La nota no puede tener más de 1,000 caracteres.", "error"); return; }
   if (kind === "abono_prestamo") {
     const loan = state.loans.find((row) => row.id === loanId);
@@ -1704,21 +1894,15 @@ async function saveMovement(form) {
   const person = state.people.find((row) => row.id === participantId);
   if (kind === "ahorro_semanal" && person?.tipo !== "socio") { toast("El ahorro semanal se registra para socios.", "error"); return; }
   if (["abono_prestamo"].includes(kind) && !loanId) { toast("Elige el préstamo al que corresponde el abono.", "error"); return; }
-  const payload = {
-    p_ciclo_id: cycle.id,
-    p_tipo_movimiento: kind,
-    p_monto: Number(amount.toFixed(2)),
-    p_metodo_pago: method,
-    p_fecha_operacion: date,
-    p_participante_id: participantId,
-    p_prestamo_id: loanId,
-    p_nota: note,
-    p_id: crypto.randomUUID()
-  };
+  const pId = crypto.randomUUID();
+  const payload = kind === "ahorro_semanal"
+    ? { p_ciclo_id: cycle.id, p_monto: Number(amount.toFixed(2)), p_metodo_pago: method, p_fecha_operacion: date, p_participante_id: participantId, p_id: pId, p_nota: note }
+    : { p_ciclo_id: cycle.id, p_tipo_movimiento: kind, p_monto: Number(amount.toFixed(2)), p_metodo_pago: method, p_fecha_operacion: date, p_participante_id: participantId, p_prestamo_id: loanId, p_nota: note, p_id: pId };
   const largeNote = amount >= LARGE_AMOUNT_CONFIRMATION ? "\n\nEl monto es alto. Revisa que no tenga un cero de más." : "";
   const deliveryNote = isOnline() ? "Se enviará ahora." : "Se guardará en este teléfono y se enviará al volver internet.";
   if (!window.confirm(`Confirma el movimiento:\n\n${movementLabels[kind]}: ${money(amount)}\nPersona: ${person ? person.nombre : "No aplica"}\nFecha: ${dateText(date)}\nPago: ${paymentLabels[method]}\n\n${deliveryNote}${largeNote}`)) return;
-  const record = { id: payload.p_id, action: "movement", owner_id: state.user.id, payload, created_at: nextQueuedAt(), status: "pending", last_error: null };
+  const action = kind === "ahorro_semanal" ? "income" : "movement";
+  const record = { id: payload.p_id, action, owner_id: state.user.id, payload, created_at: nextQueuedAt(), status: "pending", last_error: null };
   try { await storePut("queue", record); } catch (error) { toast(friendlyError(error), "error"); return; }
   await refreshPending();
   if (isOnline()) {
@@ -1792,18 +1976,18 @@ async function correctQueuedItem(form) {
   if (item.action === "loan") {
     const participantId = String(data.get("participant_id") || "");
     const participant = state.people.find((person) => person.id === participantId);
-    const capital = Number(data.get("capital"));
+    const capital = moneyInputValue(data.get("capital"));
     const date = String(data.get("date") || "");
     const weeks = Math.floor((Date.parse(`${cycle.fecha_fin}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / (7 * 86400000));
     const method = String(data.get("method") || "");
     const validation = validateSaturdayAndCycle(date, cycle, "La fecha de entrega");
     if (validation) { toast(validation, "error"); return; }
     if (!participant || participant.estatus !== "activo") { toast("Elige a una persona activa para este préstamo.", "error"); return; }
-    if (!Number.isFinite(capital) || capital <= 0 || capital > MAX_DB_AMOUNT || Math.round(capital * 100) !== capital * 100) { toast("El capital debe ser mayor que cero y tener máximo dos decimales.", "error"); return; }
+    if (!Number.isFinite(capital) || capital <= 0 || capital > MAX_DB_AMOUNT) { toast("El capital debe ser mayor que cero y tener máximo dos decimales.", "error"); return; }
     if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52 || addDays(date, weeks * 7) > cycle.fecha_fin) { toast("El préstamo debe entregarse antes del último sábado para que haya tiempo de liquidarlo.", "error"); return; }
     if (!["efectivo", "transferencia"].includes(method)) { toast("Elige efectivo o transferencia como forma de pago.", "error"); return; }
     if (participant.tipo === "externo") {
-      const outstanding = state.loans.filter((loan) => loan.participante_id === participant.id && loan.estado === "activo").reduce((sum, loan) => sum + loanCapitalBalance(loan), 0);
+      const outstanding = sumMoney(state.loans.filter((loan) => loan.participante_id === participant.id && loan.estado === "activo"), (loan) => loanCapitalBalance(loan));
       if (outstanding + capital > Number(participant.limite_credito || 0)) { toast(`El préstamo superaría el límite de crédito de ${money(participant.limite_credito)}.`, "error"); return; }
     }
     payload.p_participante_id = participantId;
@@ -1816,13 +2000,13 @@ async function correctQueuedItem(form) {
   } else if (item.action === "income") {
     const participantId = String(data.get("participant_id") || "");
     const participant = state.people.find((person) => person.id === participantId && person.tipo === "socio" && person.estatus === "activo");
-    const amount = Number(data.get("amount"));
+    const amount = moneyInputValue(data.get("amount"));
     const date = String(data.get("date") || "");
     const method = String(data.get("method") || "");
     const validation = validateIncomeDate(date, cycle);
     if (validation) { toast(validation, "error"); return; }
     if (!participant) { toast("Elige un socio activo de la caja.", "error"); return; }
-    if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_DB_AMOUNT || Math.round(amount * 100) !== amount * 100) { toast("La cantidad debe ser mayor que cero y tener máximo dos decimales.", "error"); return; }
+    if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_DB_AMOUNT) { toast("La cantidad debe ser mayor que cero, tener hasta dos decimales y respetar el límite permitido.", "error"); return; }
     if (!["efectivo", "transferencia"].includes(method)) { toast("Elige efectivo o transferencia como forma de entrega.", "error"); return; }
     payload.p_participante_id = participant.id;
     payload.p_monto = Number(amount.toFixed(2));
@@ -1835,12 +2019,12 @@ async function correctQueuedItem(form) {
     const participantId = String(data.get("participant_id") || "") || null;
     const loanId = String(data.get("loan_id") || "") || null;
     const date = String(data.get("date") || "");
-    const amount = Number(data.get("amount"));
+    const amount = moneyInputValue(data.get("amount"));
     const method = String(data.get("method") || "");
     const validation = validateSaturdayAndCycle(date, cycle, "La fecha del movimiento");
     if (validation) { toast(validation, "error"); return; }
     if (!["ahorro_semanal", "abono_prestamo", "pago_multa", "retiro_caja", "gasto", "ajuste_ingreso", "ajuste_egreso"].includes(kind)) { toast("Elige un tipo de movimiento válido.", "error"); return; }
-    if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_DB_AMOUNT || Math.round(amount * 100) !== amount * 100) { toast("El monto debe ser mayor que cero y tener máximo dos decimales.", "error"); return; }
+    if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_DB_AMOUNT) { toast("El monto debe ser mayor que cero, tener hasta dos decimales y respetar el límite permitido.", "error"); return; }
     if (!["efectivo", "transferencia"].includes(method)) { toast("Elige efectivo o transferencia como forma de pago.", "error"); return; }
     const needsPerson = ["ahorro_semanal", "abono_prestamo", "pago_multa"].includes(kind);
     let participant = state.people.find((person) => person.id === participantId);
@@ -1929,7 +2113,7 @@ async function createLoan(form) {
   if (!choice) { toast("Elige un contacto o agrega uno nuevo.", "error"); return; }
   if (choice === "__new__" && !newName) { toast("Escribe el nombre del nuevo contacto.", "error"); return; }
   if (newPhone && (newPhone.length < 10 || newPhone.length > 15)) { toast("Revisa el teléfono e incluye la lada del país.", "error"); return; }
-  if (!Number.isFinite(capital) || capital <= 0 || capital > MAX_DB_AMOUNT || Math.round(capital * 100) !== capital * 100) { toast("El capital debe estar dentro del límite permitido y tener hasta dos decimales.", "error"); return; }
+  if (!Number.isFinite(capital) || capital <= 0 || capital > MAX_DB_AMOUNT) { toast("El capital debe estar dentro del límite permitido y tener hasta dos decimales.", "error"); return; }
   if (!window.confirm(`Confirma el préstamo:\n\nContacto: ${choice === "__new__" ? newName : participantName(participantId)}\nCapital: ${money(capital)}\nRédito: 5% por cada 15 días completos sobre el capital pendiente\nPrimer cobro de réditos: después de 15 días\nEntrega: ${dateText(date)}\n\nLos réditos no se suman al capital. ¿Continuar?`)) return;
   if ((!cycle || !cycle.activo) && !state.isDemo) {
     const { error } = await supabase.rpc("asegurar_caja_automatica");
@@ -1944,37 +2128,51 @@ async function createLoan(form) {
   if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) { toast("El préstamo debe entregarse antes del último sábado para que haya tiempo de liquidarlo.", "error"); return; }
   if (choice === "__new__") {
     const existing = state.people.find((person) => person.tipo === "externo" && normalizedPersonName(person.nombre) === normalizedPersonName(newName));
-    let person = existing || null;
-    if (!person) {
-      if (state.isDemo) {
-        person = { id: crypto.randomUUID(), owner_id: state.user.id, nombre: newName, tipo: "externo", estatus: "activo", limite_credito: Number(capital.toFixed(2)) };
-        state.people.push(person);
-      } else {
-        try {
-          person = await createContactViaRpc({ name: newName, type: "externo", limit: capital });
-          state.people = [person, ...state.people.filter((row) => row.id !== person.id)].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
-        } catch (error) {
-          if (isNetworkError(error)) {
-            await refreshData();
-            person = state.people.find((row) => row.tipo === "externo" && normalizedPersonName(row.nombre) === normalizedPersonName(newName)) || null;
-            if (person) await clearContactAttempt(state.user.id, newName, "externo", capital);
-          }
-          if (!person) { toast(friendlyError(error), "error"); return; }
+    if (existing) participantId = existing.id;
+    else if (state.isDemo) {
+      const person = { id: crypto.randomUUID(), owner_id: state.user.id, nombre: newName, tipo: "externo", estatus: "activo", limite_credito: Number(capital.toFixed(2)) };
+      state.people.push(person);
+      participantId = person.id;
+      if (newPhone) state.contactPhones[person.id] = newPhone;
+    } else {
+      const signature = JSON.stringify([cycle.id, normalizedPersonName(newName), Number(capital.toFixed(2)), date, method]);
+      let attempt;
+      try { attempt = await getLoanAttempt(signature); }
+      catch (error) { toast(friendlyError(error), "error"); return; }
+      const request = {
+        p_nombre: newName, p_contacto_id: attempt.p_contacto_id, p_ciclo_id: cycle.id,
+        p_capital: Number(capital.toFixed(2)), p_plazo_semanas: weeks,
+        p_fecha_desembolso: date, p_metodo_pago: method, p_prestamo_id: attempt.p_prestamo_id, p_nota: null
+      };
+      try {
+        const { data: created, error } = await supabase.rpc("crear_prestamo_con_contacto", request);
+        if (error) {
+          if (isDefinitiveServerRejection(error)) await clearLoanAttempt(state.user.id);
+          throw error;
         }
+        if (!created?.participante_id || !created?.prestamo_id) throw new Error("Supabase no confirmó el préstamo y su contacto.");
+        participantId = created.participante_id;
+        await clearLoanAttempt(state.user.id);
+        await refreshData();
+        if (newPhone && !await saveContactPhone(participantId, newPhone)) toast("El préstamo y el contacto se guardaron. El teléfono no quedó guardado en este dispositivo; puedes capturarlo después.", "error");
+        else toast("El préstamo y el contacto se guardaron juntos.", "success");
+        state.showLoanForm = false;
+        state.view = "prestamos";
+        renderShell();
+        return;
+      } catch (error) {
+        if (isNetworkError(error)) {
+          toast("No se confirmó la respuesta. El folio quedó guardado; vuelve a enviar exactamente los mismos datos para confirmar sin duplicar.", "error");
+        } else toast(friendlyError(error), "error");
+        return;
       }
-    }
-    participantId = person.id;
-    if (newPhone && !await saveContactPhone(person.id, newPhone)) toast("El contacto sí se guardó, pero su teléfono no quedó guardado en este dispositivo.", "error");
-    if (!state.isDemo) {
-      await refreshData();
-      if (!state.people.some((row) => row.id === person.id)) state.people = [person, ...state.people].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
     }
   }
   const participant = state.people.find((person) => person.id === participantId);
   if (!participant || participant.estatus !== "activo") { toast("Ese contacto no está disponible. Actualiza la información e intenta de nuevo.", "error"); return; }
   if (participant.tipo === "externo") {
-    const outstandingCapital = state.loans.filter((loan) => loan.participante_id === participant.id && loan.estado === "activo").reduce((sum, loan) => sum + loanCapitalBalance(loan), 0);
-    if (outstandingCapital + capital > Number(participant.limite_credito || 0)) { toast(`Este préstamo rebasaría el límite de ${money(participant.limite_credito)} para esta persona.`, "error"); return; }
+    const outstandingCapital = sumMoney(state.loans.filter((loan) => loan.participante_id === participant.id && loan.estado === "activo"), (loan) => loanCapitalBalance(loan));
+    if (addMoney(outstandingCapital, capital) > Number(participant.limite_credito || 0)) { toast(`Este préstamo rebasaría el límite de ${money(participant.limite_credito)} para esta persona.`, "error"); return; }
   }
   const payload = {
     p_ciclo_id: cycle.id,
@@ -1999,7 +2197,7 @@ async function cancelTransaction(id, button) {
   const transaction = state.transactions.find((row) => row.id === id);
   if (!transaction || transaction.anulado) return;
   if (!state.isDemo && !isOnline()) { toast("Conéctate para anular un movimiento y guardar la explicación.", "error"); return; }
-  const reason = window.prompt("¿Por qué se anula este movimiento? Escribe al menos cinco caracteres.");
+  const reason = await requestTextDialog({ title: "Anular movimiento", label: "Explica por qué se corrige", placeholder: "Escribe al menos cinco caracteres", submitLabel: "Continuar", multiline: true, maxLength: 1000 });
   if (reason === null) return;
   if (reason.trim().length < 5) { toast("La explicación debe tener al menos cinco caracteres.", "error"); return; }
   if (!window.confirm(`Se anulará este movimiento y se guardará la explicación en la bitácora. No se puede borrar después.\n\nMotivo: ${reason.trim()}\n\n¿Confirmas la anulación?`)) return;
@@ -2038,17 +2236,17 @@ async function closeSeason(form) {
     if (!cycle) { toast("No encontramos una caja abierta.", "error"); return; }
     if (!isSaturday(cycle.fecha_fin) || cycle.fecha_fin > todayMx()) { toast("La entrega estará disponible cuando llegue el último sábado de la temporada.", "error"); return; }
     const data = new FormData(form);
-    const cash = Number(data.get("cash"));
-    const bank = Number(data.get("bank"));
+    const cash = moneyInputValue(data.get("cash"));
+    const bank = moneyInputValue(data.get("bank"));
     const rawNote = String(data.get("note") || "");
     const note = rawNote.trim() || null;
-    if ([cash, bank].some((value) => !Number.isFinite(value) || value < 0 || value > MAX_DB_AMOUNT || Math.round(value * 100) !== value * 100)) { toast("Los saldos deben ser cero o mayores y tener máximo dos decimales.", "error"); return; }
+    if ([cash, bank].some((value) => !Number.isFinite(value) || value < 0 || value > MAX_DB_AMOUNT)) { toast("Los saldos deben ser cero o mayores y tener máximo dos decimales.", "error"); return; }
     if (rawNote.length > 1000) { toast("La explicación no puede tener más de 1,000 caracteres.", "error"); return; }
     const pending = state.pending.filter((item) => item.payload.p_ciclo_id === cycle.id);
     if (pending.length) { toast(`Hay ${pending.length} movimiento${pending.length === 1 ? "" : "s"} sin enviar. Sincronízalos o revísalos antes de entregar.`, "error"); return; }
     const unpaid = openLoans(cycle.id);
     if (unpaid.length) { toast(`Quedan ${unpaid.length} préstamo${unpaid.length === 1 ? "" : "s"} por cobrar. Registra los pagos antes de entregar.`, "error"); return; }
-    const savings = state.transactions.filter((tx) => tx.ciclo_id === cycle.id && tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado).reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+    const savings = sumMoney(state.transactions.filter((tx) => tx.ciclo_id === cycle.id && tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado), (tx) => tx.monto);
     if (savings <= 0) { toast("Aún no hay aportaciones para calcular el reparto.", "error"); return; }
     if (!state.expectedBalances) { toast("No pudimos calcular los saldos esperados. Actualiza la pantalla e intenta de nuevo.", "error"); return; }
     const discrepancy = Math.abs(cash - state.expectedBalances.efectivo) > 10 || Math.abs(bank - state.expectedBalances.transferencias) > 10;
@@ -2268,7 +2466,7 @@ window.addEventListener("offline", () => renderShell());
 window.addEventListener("focus", () => verifyAccessOnReturn());
 window.addEventListener("pageshow", () => verifyAccessOnReturn());
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") verifyAccessOnReturn(); });
-window.addEventListener("storage", () => { if (state.user) refreshPending(); });
+window.addEventListener("storage", (event) => { if (event.key === "mi-caja-queue-change" && state.user) refreshPending(); });
 
 supabase.auth.onAuthStateChange((event, session) => {
   if (event === "PASSWORD_RECOVERY") {
@@ -2291,28 +2489,47 @@ supabase.auth.onAuthStateChange((event, session) => {
   // its own signInWithPassword result and is the only path into the app.
   if (!state.user) return;
   queueMicrotask(() => {
-    if (session?.user?.user_metadata?.must_change_password === true || session?.user?.id !== state.user?.id || !session) startSession(session?.user?.id === state.user?.id ? session : null);
+    if (session?.user?.id !== state.user?.id || !session) startSession(session?.user?.id === state.user?.id ? session : null);
     else { state.session = session; state.user = session.user; }
   });
 });
 
 async function verifyAccessOnReturn() {
   if (!state.user || state.isDemo || state.passwordRecovery || document.visibilityState === "hidden" || verifyingAccess) return;
-  if (state.user.user_metadata?.must_change_password === true) { renderPasswordChange(); return; }
+  if (!isOnline()) { renderShell(); return; }
   verifyingAccess = true;
-  appScreen.classList.add("hidden");
-  authScreen.classList.remove("hidden");
-  authScreen.innerHTML = `<main class="safe-top safe-bottom flex min-h-screen items-center justify-center px-4"><section class="card text-center"><h1 class="text-xl font-extrabold">Mi Caja</h1><p class="mt-2 text-sm text-slate-500">Revisando el acceso…</p></section></main>`;
   try {
     const { data, error } = await supabase.auth.getUser();
-    if (error) { verifyingAccess = false; renderLogin("No pudimos comprobar tu acceso. Revisa tu conexión e inicia sesión de nuevo."); return; }
+    if (error) {
+      if (isNetworkError(error)) { renderShell(); return; }
+      await startSession(null);
+      renderLogin("No pudimos comprobar tu acceso. Inicia sesión de nuevo.");
+      return;
+    }
     if (!data.user) { await startSession(null); return; }
     state.user = data.user;
     state.session = { ...state.session, user: data.user };
+    const { data: mustChange, error: gateError } = await supabase.rpc("mi_caja_requiere_cambio_contrasena");
+    if (gateError) {
+      if (isNetworkError(gateError)) { renderShell(); return; }
+      await startSession(null);
+      renderLogin("No pudimos confirmar el estado de tu acceso. Inicia sesión de nuevo.", data.user.email || "");
+      return;
+    }
+    state.mustChangePassword = mustChange === true;
+    state.accessConfirmed = !state.mustChangePassword;
     verifyingAccess = false;
-    if (data.user.user_metadata?.must_change_password === true) renderPasswordChange();
-    else await startSession(state.session);
-  } catch { verifyingAccess = false; renderLogin("No pudimos comprobar tu acceso. Revisa tu conexión e inicia sesión de nuevo."); }
+    if (state.mustChangePassword) renderPasswordChange();
+    else { renderShell(); await refreshData(); }
+  } catch (error) {
+    if (isNetworkError(error)) renderShell();
+    else {
+      state.accessConfirmed = false;
+      state.mustChangePassword = false;
+      await startSession(null);
+      renderLogin("No pudimos comprobar tu acceso. Revisa tu conexión e inicia sesión de nuevo.");
+    }
+  }
   finally { verifyingAccess = false; }
 }
 

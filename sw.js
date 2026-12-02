@@ -1,5 +1,5 @@
-const CACHE_NAME = "mi-caja-shell-v20";
-const SHELL = ["./index.html", "./manifest.webmanifest", "./icon.svg", "./styles.css", "./app.js?v=20"];
+const CACHE_NAME = "mi-caja-shell-v22";
+const SHELL = ["./index.html", "./manifest.webmanifest", "./icon.svg", "./styles.css", "./app.js?v=22"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));

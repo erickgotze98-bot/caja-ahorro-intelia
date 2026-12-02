@@ -223,6 +223,11 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .contact-calendar-day.savings { border-color: #a5ddc0; background: #e2f6ea; color: #146246; }
 .contact-calendar-day.loan { border-color: #e7c878; background: #fff6df; color: #88600d; }
 .contact-calendar-day.mixed { border-color: #c6b6e7; background: #f0eaff; color: #5d438c; }
+.mi-caja-native-dialog { width: min(92vw, 28rem); max-width: none; max-height: 88vh; border: 0; padding: 0; background: transparent; overflow: visible; }
+.mi-caja-native-dialog::backdrop { background: rgba(17, 39, 30, .46); backdrop-filter: blur(3px); }
+.mi-caja-dialog-form { display: grid; gap: 16px; border: 1px solid #e4ebe6; border-radius: 22px; background: #fff; padding: 22px; box-shadow: 0 24px 70px rgba(12, 37, 26, .22); }
+.mi-caja-dialog-form h2 { color: #174d38; font-size: 20px; font-weight: 800; }
+.mi-caja-dialog-form textarea { resize: vertical; }
 @media (min-width: 640px) {
   .modal-backdrop { align-items: center; }
   .contact-calendar-list { grid-template-columns: repeat(2,minmax(0,1fr)); }
