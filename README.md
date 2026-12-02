@@ -7,10 +7,10 @@ Aplicación web privada para administrar ahorros y préstamos. Usa HTML, JavaScr
 - Inicio de sesión con Supabase Auth. Si el perfil exige cambio de contraseña, se bloquea la app hasta validar la contraseña actual y guardar una nueva.
 - Recuperación de acceso por correo desde la pantalla de inicio; el enlace abre un formulario para crear una contraseña nueva sin conocer la anterior.
 - Modo de simulación local con un botón claramente marcado; usa datos ficticios, cambia las fechas de temporada según el año y no consulta ni escribe datos reales de Supabase.
-- Resumen financiero, movimientos por mes, pendientes de cobro, préstamos activos y contactos.
+- Resumen financiero sin alta de contactos, movimientos por mes, pendientes de cobro, préstamos activos y contactos. Los formularios de altas solo aparecen al pulsar Agregar.
 - Calendario por caja y mes, con semanas marcadas por ahorros o pagos, detalle semanal, acceso rápido a registros y salto por semana `#S…`.
-- Calendario compacto por contacto e historial agrupado por mes. Los teléfonos para WhatsApp se guardan solo en el dispositivo.
-- Ahorros con recordatorio semanal flexible. La aportación puede anotarse después sin que se bloquee por una semana omitida.
+- Calendario individual por contacto con todas las fechas históricas de aportaciones y abonos. Las plantillas de WhatsApp incluyen saludo, aviso general y estado de cuenta.
+- Frecuencia semanal o quincenal guardada por socio. Pendientes compara el periodo vigente con los movimientos registrados y ofrece un recordatorio directo.
 - Préstamos con 5% simple por cada periodo completo de 15 días, sobre el capital pendiente. Los réditos no se suman al capital y cada abono se aplica primero a réditos y después a capital. Los abonos de préstamo se registran en sábado y siguen el orden de pagos ya guardados.
 - Cola offline en IndexedDB por cuenta. Conserva el mismo `p_id` y los datos originales; cada movimiento rechazado muestra el motivo y permite corregirse o descartarse sin detener los demás.
 - Temporadas automáticas de diciembre a noviembre, historial anual y conciliación final al entregar, con tolerancia de $10 y reparto proporcional calculado por el backend.
@@ -19,7 +19,7 @@ Aplicación web privada para administrar ahorros y préstamos. Usa HTML, JavaScr
 
 La app usa la Project URL y la llave publicable proporcionadas para Mi Caja. La llave publicable está pensada para clientes web. Nunca añadas la `service_role` key ni contraseñas al repositorio o al navegador. Los cambios de datos se realizan por funciones RPC protegidas por RLS y con `p_id`; el cliente guarda atómicamente en IndexedDB el folio del alta de contactos para que otra pestaña del mismo dispositivo también reutilice el folio si se pierde la respuesta de red.
 
-Aplica las migraciones del repositorio en orden, incluidas `20261121190000_interest_every_15_days.sql`, `20261121200000_guard_loan_annulment_order.sql` y `20261129210000_contact_creation_rpc.sql`, antes de usar los nuevos cálculos y el alta de contactos por RPC. La primera se detiene si detecta préstamos previos sin conciliación; revisa las cuentas existentes antes de reintentarla. En la base consultada para este cambio no había préstamos registrados.
+Aplica las migraciones del repositorio en orden, incluidas las migraciones de interés, orden de anulaciones, alta de contactos y 20261201120000_contact_contribution_frequency.sql, antes de usar los nuevos cálculos y la frecuencia de aportación. La migración de interés se detiene si detecta préstamos previos sin conciliación; revisa las cuentas existentes antes de reintentarla.
 
 ## Desarrollo local
 
@@ -60,4 +60,4 @@ npx cap sync
 - Para mantener consistente el historial de réditos, los abonos de un préstamo se anulan del más reciente al más antiguo. La app bloquea el botón de anulación en pagos anteriores y Supabase aplica la misma regla.
 - La base sigue siendo la autoridad final para fechas, saldos, RLS, permisos e idempotencia. El frontend valida y explica los rechazos, pero no sustituye esas reglas.
 - Los movimientos en cola y la caché de datos quedan en IndexedDB separados por cuenta. El almacenamiento local del navegador no está cifrado; usa bloqueo del dispositivo y evita compartir el perfil del navegador.
-- Los datos de teléfono y preferencias de recordatorio permanecen locales en cada dispositivo.
+- Los teléfonos de contacto permanecen locales en cada dispositivo. La frecuencia semanal/quincenal está guardada en Supabase.

@@ -24,7 +24,8 @@ const toastRegion = document.querySelector("#toast-region");
 const viewNames = {
   inicio: "Resumen", prestamos: "Préstamos",
   personas: "Contactos", alertas: "Pendientes", movimientos: "Movimientos",
-  cobrar: "Registrar pago", temporadas: "Historial de cajas", calendario: "Calendario"
+  cobrar: "Registrar pago", temporadas: "Historial de cajas", calendario: "Calendario",
+  "calendario-contacto": "Calendario del contacto"
 };
 const movementLabels = {
   ahorro_semanal: "Ahorro semanal", abono_prestamo: "Abono a préstamo",
@@ -39,8 +40,9 @@ const state = {
   expectedBalances: null, flow: [], pending: [], selectedCycleId: null, loading: false,
   syncing: false, actionBusy: false, refreshAt: null, menuOpen: false,
   selectedPersonId: null, personSearch: "", selectedStatementMonth: "", statementPersonId: null, selectedLoanForPayment: null,
-  showMovementForm: false, showPersonForm: false, loanPersonChoice: "", contactPhones: {},
-  collectionPersonId: null, collectionReturnView: "alertas", contactFrequency: {},
+  showMovementForm: false, showPersonForm: false, showLoanForm: false, loanPersonChoice: "", contactPhones: {},
+  collectionPersonId: null, collectionReturnView: "alertas",
+  whatsappPersonId: null, frequencyEditorPersonId: null, frequencySavingId: null,
   calendarPersonId: null, calendarCycleId: null, calendarMonth: "", calendarWeek: "", collectionDate: null,
   personFilter: "all", missedWeeks: {}, isDemo: false, passwordRecovery: storedPasswordRecovery() || hasPasswordRecoveryMarker()
 };
@@ -271,43 +273,44 @@ async function storeDelete(storeName, key) {
   });
 }
 
-async function contactAttemptKey(userId, name, type, limit) {
+async function contactAttemptKey(userId, name, type, limit, frequency = "semanal") {
   if (!window.crypto?.subtle || typeof TextEncoder === "undefined") throw new Error("Este navegador no permite conservar el folio del alta. Actualiza el navegador e intenta de nuevo.");
-  const source = JSON.stringify([userId, type, String(name || "").trim().replace(/\s+/g, " "), Number(limit).toFixed(2)]);
+  const source = JSON.stringify([userId, type, String(name || "").trim().replace(/\s+/g, " "), Number(limit).toFixed(2), frequency]);
   const digest = new Uint8Array(await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)));
   const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${userId}:${hash}`;
 }
 
-async function clearContactAttempt(userId, name, type, limit) {
-  try { await storeDelete("contact_attempts", await contactAttemptKey(userId, name, type, limit)); } catch {}
+async function clearContactAttempt(userId, name, type, limit, frequency = "semanal") {
+  try { await storeDelete("contact_attempts", await contactAttemptKey(userId, name, type, limit, frequency)); } catch {}
 }
 
-async function createContactViaRpc({ name, type, limit }) {
+async function createContactViaRpc({ name, type, limit, frequency = "semanal" }) {
   const userId = state.user?.id;
   if (!userId) throw new Error("No autenticado.");
   const cleanName = String(name || "").trim().replace(/\s+/g, " ");
   const cleanLimit = Number(Number(limit).toFixed(2));
-  const key = await contactAttemptKey(userId, cleanName, type, cleanLimit);
+  const key = await contactAttemptKey(userId, cleanName, type, cleanLimit, frequency);
   if (contactCreatePromises.has(key)) return contactCreatePromises.get(key);
 
   const task = (async () => {
     let attempt = await storeGetOrAdd("contact_attempts", {
-      key, owner_id: userId, name: cleanName, type, limit: cleanLimit,
+      key, owner_id: userId, name: cleanName, type, limit: cleanLimit, frequency,
       p_id: window.crypto.randomUUID(), created_at: new Date().toISOString()
     });
-    if (attempt && (attempt.owner_id !== userId || attempt.name !== cleanName || attempt.type !== type || attempt.limit !== cleanLimit)) {
+    if (attempt && (attempt.owner_id !== userId || attempt.name !== cleanName || attempt.type !== type || attempt.limit !== cleanLimit || attempt.frequency !== frequency)) {
       throw new Error("No se pudo confirmar un alta anterior. Revisa la conexión y vuelve a intentar.");
     }
 
     const { data: id, error } = await supabase.rpc("crear_socio_cliente", {
-      p_nombre: cleanName, p_tipo: type, p_limite_credito: cleanLimit, p_id: attempt.p_id
+      p_nombre: cleanName, p_tipo: type, p_limite_credito: cleanLimit, p_id: attempt.p_id,
+      p_frecuencia_aportacion: frequency
     });
     if (error) throw error;
     if (typeof id !== "string" || !id) throw new Error("Supabase no confirmó el alta del contacto. Intenta de nuevo con el mismo folio.");
 
     const { data: person, error: readError } = await supabase.from("socios_y_clientes")
-      .select("id,owner_id,nombre,tipo,estatus,limite_credito,creado_at")
+      .select("id,owner_id,nombre,tipo,estatus,limite_credito,frecuencia_aportacion,creado_at")
       .eq("id", id).single();
     if (readError) throw readError;
     if (!person || person.owner_id !== userId) throw new Error("No pudimos confirmar el contacto en tu cuenta. Actualiza la lista antes de repetir el alta.");
@@ -568,7 +571,6 @@ function seedDemoData() {
   state.view = "inicio"; state.menuOpen = false; state.selectedCycleId = cycleId; state.selectedPersonId = null;
   state.collectionPersonId = null; state.collectionReturnView = "alertas"; state.pending = []; state.syncing = false; state.actionBusy = false;
   state.contactPhones = { [personIds.erick]: "5215550101001", [personIds.ana]: "5215550101002", [personIds.luisa]: "5215550101003", [personIds.javier]: "5215550101004" };
-  state.contactFrequency = { [personIds.erick]: "fortnightly", [personIds.ana]: "weekly", [personIds.luisa]: "flexible" };
   state.missedWeeks = { [`${personIds.ana}:${currentSaturday}`]: true };
   const previousCycleId = "demo-cycle-previous";
   state.cycles = [
@@ -576,9 +578,9 @@ function seedDemoData() {
     { id: previousCycleId, owner_id: state.user.id, nombre: priorDemoSeason.name, fecha_inicio: priorDemoSeason.start, fecha_fin: priorDemoSeason.end, activo: false, saldo_inicial_efectivo: 0, saldo_inicial_transferencias: 0, reserva_minima: 0 }
   ];
   state.people = [
-    { id: personIds.erick, owner_id: state.user.id, nombre: "Erick Pardo", tipo: "socio", estatus: "activo", limite_credito: 0 },
-    { id: personIds.ana, owner_id: state.user.id, nombre: "Ana Torres", tipo: "socio", estatus: "activo", limite_credito: 0 },
-    { id: personIds.luisa, owner_id: state.user.id, nombre: "Luisa Gómez", tipo: "socio", estatus: "activo", limite_credito: 0 },
+    { id: personIds.erick, owner_id: state.user.id, nombre: "Erick Pardo", tipo: "socio", estatus: "activo", limite_credito: 0, frecuencia_aportacion: "quincenal" },
+    { id: personIds.ana, owner_id: state.user.id, nombre: "Ana Torres", tipo: "socio", estatus: "activo", limite_credito: 0, frecuencia_aportacion: "semanal" },
+    { id: personIds.luisa, owner_id: state.user.id, nombre: "Luisa Gómez", tipo: "socio", estatus: "activo", limite_credito: 0, frecuencia_aportacion: "semanal" },
     { id: personIds.javier, owner_id: state.user.id, nombre: "Javier Cruz", tipo: "externo", estatus: "activo", limite_credito: 3000 }
   ];
   state.loans = [
@@ -686,6 +688,7 @@ function icon(name, size = 20) {
     logout: '<path d="M10 17l5-5-5-5M15 12H3M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/>',
     message: '<path d="M21 11.5a8.5 8.5 0 0 1-12.7 7.4L3 20l1.1-4.2A8.5 8.5 0 1 1 21 11.5Z"/>',
     menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    edit: '<path d="m16 4 4 4M5 19l4-.8L19 8a2.1 2.1 0 0 0-3-3l-10 10L5 19z"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
     bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
     hand: '<path d="M8 12V5a2 2 0 0 1 4 0v6-7a2 2 0 0 1 4 0v8-6a2 2 0 0 1 4 0v8c0 4-3 7-7 7h-1c-2 0-3-1-4-2l-4-4a2 2 0 0 1 3-3l2 2"/>',
@@ -703,23 +706,62 @@ function loadLocalPreferences() {
   try {
     const key = `mi-caja-preferencias-v1:${state.user?.id || "signed-out"}`;
     const value = JSON.parse(localStorage.getItem(key) || "{}");
-    state.contactFrequency = value.contactFrequency || {};
     state.missedWeeks = value.missedWeeks || {};
-  } catch { state.contactFrequency = {}; state.missedWeeks = {}; }
+  } catch { state.missedWeeks = {}; }
 }
 
 function saveLocalPreferences() {
   if (!state.user || state.isDemo) return;
-  try { localStorage.setItem(`mi-caja-preferencias-v1:${state.user.id}`, JSON.stringify({ contactFrequency: state.contactFrequency, missedWeeks: state.missedWeeks })); }
+  try { localStorage.setItem(`mi-caja-preferencias-v1:${state.user.id}`, JSON.stringify({ missedWeeks: state.missedWeeks })); }
   catch { toast("No pudimos guardar las preferencias en este teléfono.", "error"); }
 }
 
-function contactFrequency(person) { return state.contactFrequency[person?.id] || "flexible"; }
+function contactFrequency(person) {
+  return person?.frecuencia_aportacion === "quincenal" ? "fortnightly" : "weekly";
+}
 
-function setContactFrequency(personId, frequency) {
-  if (!["weekly", "fortnightly", "flexible"].includes(frequency)) return;
-  state.contactFrequency[personId] = frequency;
-  saveLocalPreferences();
+function frequencyLabel(person) {
+  return contactFrequency(person) === "fortnightly" ? "Quincenal" : "Semanal";
+}
+
+async function updateContactFrequency(personId, frequency) {
+  const person = state.people.find((row) => row.id === personId);
+  if (!person || person.tipo !== "socio" || !["semanal", "quincenal"].includes(frequency)) {
+    toast("No pudimos guardar ese tipo de nómina. Elige semanal o quincenal.", "error");
+    renderShell();
+    return;
+  }
+  if (state.frequencySavingId === personId) return;
+  if (state.isDemo) {
+    person.frecuencia_aportacion = frequency;
+    state.frequencyEditorPersonId = null;
+    renderShell();
+    toast("Tipo de nómina actualizado en los datos de prueba.", "success");
+    return;
+  }
+  if (!isOnline()) {
+    toast("Conéctate a internet para actualizar el tipo de nómina del socio.", "error");
+    renderShell();
+    return;
+  }
+  state.frequencySavingId = personId;
+  renderShell();
+  try {
+    const { data, error } = await supabase.rpc("actualizar_frecuencia_aportacion", {
+      p_participante_id: personId,
+      p_frecuencia: frequency
+    });
+    if (error) throw error;
+    if (data !== frequency) throw new Error("Supabase no confirmó el cambio de frecuencia.");
+    person.frecuencia_aportacion = frequency;
+    state.frequencyEditorPersonId = null;
+    toast("Tipo de nómina actualizado.", "success");
+  } catch (error) {
+    toast(friendlyError(error), "error");
+  } finally {
+    state.frequencySavingId = null;
+    renderShell();
+  }
 }
 
 function setMissedWeek(personId, saturday, missed) {
@@ -766,16 +808,22 @@ function participantDues(person, cycle = selectedCycle()) {
   const loans = openLoans(cycle.id).filter((loan) => loan.participante_id === person.id);
   const loanTotal = loans.reduce((sum, loan) => sum + loanBalance(loan), 0);
   const interest = loans.reduce((sum, loan) => sum + loanInterestBalance(loan), 0);
-  const range = savingsWeekRange(cycle);
+  const today = todayMx();
+  const cadenceDays = frequency === "fortnightly" ? 15 : 7;
+  const cycleStart = cycle.fecha_inicio;
+  const elapsed = Math.max(0, Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${cycleStart}T00:00:00Z`)) / 86400000));
+  const periodIndex = Math.floor(elapsed / cadenceDays);
+  const periodStart = addDays(cycleStart, periodIndex * cadenceDays);
+  const periodEnd = [addDays(periodStart, cadenceDays - 1), cycle.fecha_fin].sort()[0];
   const savingsRecorded = person.tipo === "socio" && state.transactions.some((tx) =>
     tx.ciclo_id === cycle.id && tx.participante_id === person.id && tx.tipo_movimiento === "ahorro_semanal"
-    && !tx.anulado && tx.fecha_operacion >= range.start && tx.fecha_operacion <= range.end
+    && !tx.anulado && tx.fecha_operacion >= periodStart && tx.fecha_operacion <= today
   );
-  const savingsPending = person.tipo === "socio" && cycle.activo && todayMx() <= cycle.fecha_fin && frequency !== "flexible"
-    && (frequency === "weekly" ? !savingsRecorded : !state.transactions.some((tx) => tx.ciclo_id === cycle.id && tx.participante_id === person.id && tx.tipo_movimiento === "ahorro_semanal" && !tx.anulado && tx.fecha_operacion >= addDays(todayMx(), -13)));
+  const savingsPending = person.tipo === "socio" && cycle.activo && today >= cycleStart
+    && today <= cycle.fecha_fin && today <= periodEnd && !savingsRecorded;
   const hasLoan = loanTotal > 0.01;
   const type = savingsPending && hasLoan ? "Caja y réditos" : savingsPending ? "Caja de ahorro" : hasLoan ? "Réditos" : "";
-  return { person, loans, loanTotal, interest, savingsPending, type, week: range, frequency };
+  return { person, loans, loanTotal, interest, savingsPending, type, week: { start: periodStart, end: periodEnd }, frequency };
 }
 
 function collectablePeople(cycle = selectedCycle()) {
@@ -886,13 +934,18 @@ function renderShell() {
   const pending = queueCount();
   const alerts = alertCount();
   const greetingName = h(firstName() || "bienvenido");
+  const headerAction = state.view === "personas"
+    ? `<button data-action="toggle-person-form" class="btn-primary header-add">${icon("plus", 17)} ${state.showPersonForm ? "Cancelar" : "Agregar"}</button>`
+    : state.view === "prestamos"
+      ? `<button data-action="toggle-loan-form" class="btn-primary header-add">${icon("plus", 17)} ${state.showLoanForm ? "Cancelar" : "Agregar"}</button>`
+      : `<button data-action="navigate" data-view="alertas" class="icon-button alert-button" aria-label="Pendientes">${icon("bell", 21)}${alerts ? `<span class="alert-count">${alerts > 99 ? "99+" : alerts}</span>` : ""}</button>`;
   const top = `
     <header class="app-header safe-top sticky top-0 z-30 ${state.isDemo ? "demo-header" : ""}">
       <div class="mx-auto flex max-w-4xl items-center justify-between gap-2 px-4 py-3 sm:px-6">
         <div class="flex min-w-0 items-center gap-3"><button class="icon-button" data-action="toggle-menu" aria-label="Abrir perfil e historial">${icon("menu", 21)}</button><div class="min-w-0"><p class="truncate text-base font-extrabold leading-5 text-forest-900">Hola, ${greetingName}, bienvenido,</p><p class="text-sm leading-5 text-slate-600">¿qué quieres hacer hoy?</p><p class="truncate text-[11px] font-semibold text-forest-700">${h(selectedCycle()?.nombre || "La primera temporada se abrirá sola")}</p></div></div>
         <div class="flex shrink-0 items-center gap-2">
           ${pending && isOnline() ? `<button data-action="sync" class="icon-button hidden sm:inline-flex" aria-label="Enviar movimientos pendientes" ${state.syncing ? "disabled" : ""}>${icon("refresh", 18)}</button>` : ""}
-          ${state.view === "personas" ? `<button data-action="toggle-person-form" class="btn-primary header-add">${icon("plus", 17)} Agregar</button>` : `<button data-action="navigate" data-view="alertas" class="icon-button alert-button ${state.view === "alertas" ? "active" : ""}" aria-label="Pendientes${alerts ? `, ${alerts}` : ""}">${icon("bell", 21)}${alerts ? `<span class="alert-count">${alerts > 99 ? "99+" : alerts}</span>` : ""}</button>`}
+          ${headerAction}
         </div>
       </div>
     </header>`;
@@ -954,7 +1007,7 @@ function renderDashboard() {
   const gainsValue = Number(gains?.utilidad_neta || 0);
   const estimate = gainsValue + interestLeft;
   const interestRows = liveLoans.map((loan) => `<div class="interest-row"><span>${h(participantName(loan.participante_id))}</span><strong>${money(loanInterestBalance(loan))}</strong></div>`).join("");
-  return `${!cycle ? `<section class="empty-season"><img src="./icon.svg" alt="" /><h2>${state.cycles.length ? "La siguiente caja se abrirá sola" : "Tu caja se abrirá sola"}</h2><p>Conéctate y registra la primera aportación o préstamo cuando empiece la temporada. Aparecerá automáticamente en tu historial.</p><button class="btn-secondary mt-4" data-action="navigate" data-view="personas">Agregar contactos</button></section>` : ""}
+  return `${!cycle ? `<section class="empty-season"><img src="./icon.svg" alt="" /><h2>${state.cycles.length ? "La siguiente caja se abrirá sola" : "Tu caja se abrirá sola"}</h2><p>Conéctate y registra la primera aportación o préstamo cuando empiece la temporada. Aparecerá automáticamente en tu historial.</p></section>` : ""}
     <section class="balance-card" aria-label="Saldo y distribución del dinero">
       <p class="balance-eyebrow">Saldo actual</p><p class="balance-value">${state.liquidity ? money(available) : "—"}</p>
       <p class="balance-caption">Es el dinero que hay en la caja ahora mismo.</p>
@@ -979,10 +1032,10 @@ function renderAlerts() {
     const lateDays = due.loans.reduce((max, loan) => Math.max(max, Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${loan.fecha_vencimiento}T00:00:00Z`)) / 86400000)), 0);
     const loanStatus = due.loanTotal > 0.01 ? (lateDays > 0 ? `${lateDays} día${lateDays === 1 ? "" : "s"} de retraso` : due.loans.some((loan) => loan.fecha_vencimiento === today) ? "Vence hoy" : "Préstamo por pagar") : "";
     const badge = due.type === "Caja y réditos" ? "badge-both" : due.type === "Caja de ahorro" ? "badge-green" : "badge-amber";
-    return `<article class="due-card"><div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0"><h3 class="text-lg font-extrabold">${h(due.person.nombre)}</h3><span class="badge ${badge} mt-2">${due.type}</span><span class="badge badge-gray ml-2 mt-2">${due.frequency === "weekly" ? "Cada semana" : "Cada 15 días"}</span></div>${lateDays > 0 && due.loanTotal > 0.01 ? `<span class="badge badge-red">Atrasado</span>` : ""}</div><div class="due-detail mt-4">${due.savingsPending ? `<p><strong>Aportación por registrar:</strong> recordatorio de ${due.frequency === "weekly" ? "esta semana" : "los últimos 15 días"}.</p>` : ""}${due.loanTotal > 0.01 ? `<p><strong>Préstamos por cobrar:</strong> ${money(due.loanTotal)}${loanStatus ? ` · ${loanStatus}` : ""}</p><p><strong>Réditos pendientes:</strong> ${money(due.interest)}</p>` : ""}</div><div class="mt-4 flex flex-wrap gap-2"><button class="btn-secondary" data-action="whatsapp" data-person="${h(due.person.id)}">${icon("message", 17)} Recordar</button><button class="btn-primary" data-action="collect-person" data-person="${h(due.person.id)}">${due.savingsPending && due.loanTotal <= 0.01 ? "Anotar ahorro" : "Cobrar"}</button></div></article>`;
+    return `<article class="due-card"><div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0"><h3 class="text-lg font-extrabold">${h(due.person.nombre)}</h3><span class="badge ${badge} mt-2">${due.type}</span><span class="badge badge-gray ml-2 mt-2">${frequencyLabel(due.person)}</span></div>${lateDays > 0 && due.loanTotal > 0.01 ? `<span class="badge badge-red">Atrasado</span>` : ""}</div><div class="due-detail mt-4">${due.savingsPending ? `<p><strong>Aportación pendiente:</strong> corresponde al periodo ${dateText(due.week.start)}–${dateText(due.week.end)}.</p>` : ""}${due.loanTotal > 0.01 ? `<p><strong>Préstamos por cobrar:</strong> ${money(due.loanTotal)}${loanStatus ? ` · ${loanStatus}` : ""}</p><p><strong>Réditos pendientes:</strong> ${money(due.interest)}</p>` : ""}</div><div class="mt-4 flex flex-wrap gap-2"><button class="btn-secondary" data-action="remind-whatsapp" data-person="${h(due.person.id)}">${icon("message", 17)} Recordar por WhatsApp</button><button class="btn-primary" data-action="collect-person" data-person="${h(due.person.id)}">${due.savingsPending && due.loanTotal <= 0.01 ? "Anotar ahorro" : "Cobrar"}</button></div></article>`;
   }).join("");
   const blocked = state.pending.filter((item) => item.status === "blocked");
-  return `<div class="space-y-4"><section class="section-intro"><p>Recordatorios flexibles y pagos por cobrar. Puedes elegir cada semana, cada 15 días o sin recordatorio para cada contacto.</p>${cycle ? `<span>Semana actual: ${dateText(savingsWeekRange(cycle).start)} – ${dateText(savingsWeekRange(cycle).end)}</span>` : ""}</section>${cards || `<section class="empty-season"><h2>Todo al día</h2><p>No hay recordatorios ni préstamos por cobrar.</p></section>`}${blocked.length ? `<section class="attention-card"><div class="flex items-start justify-between gap-3"><div><h2 class="font-extrabold">Movimientos rechazados</h2><p class="mt-1 text-sm">${blocked.length} movimiento${blocked.length === 1 ? "" : "s"} necesita${blocked.length === 1 ? "" : "n"} revisión. Abre cada aviso para corregirlo o descartarlo; los demás siguen sincronizándose.</p></div><span class="badge badge-red">${blocked.length}</span></div><div class="mt-4 space-y-3">${blocked.map(renderQueueEntry).join("")}</div></section>` : ""}${state.pending.some((item) => item.status === "pending") ? `<section class="card"><div class="flex items-center justify-between gap-3"><div><h2 class="font-extrabold">Guardados en este teléfono</h2><p class="mt-1 text-sm text-slate-500">Se enviarán con el mismo folio al recuperar la conexión.</p></div><button data-action="sync" class="btn-secondary" ${!isOnline() || state.syncing ? "disabled" : ""}>Enviar ahora</button></div>${state.pending.filter((item) => item.status === "pending").map(renderQueueEntry).join("")}</section>` : ""}</div>`;
+  return `<div class="space-y-4"><section class="section-intro"><p>Solo aparecen aportaciones que corresponden al periodo actual y aún no se han registrado, además de los préstamos pendientes.</p>${cycle ? `<span>La frecuencia de cada socio define el periodo vigente.</span>` : ""}</section>${cards || `<section class="empty-season"><h2>Todo al día</h2><p>No hay recordatorios ni préstamos por cobrar.</p></section>`}${blocked.length ? `<section class="attention-card"><div class="flex items-start justify-between gap-3"><div><h2 class="font-extrabold">Movimientos rechazados</h2><p class="mt-1 text-sm">${blocked.length} movimiento${blocked.length === 1 ? "" : "s"} necesita${blocked.length === 1 ? "" : "n"} revisión. Abre cada aviso para corregirlo o descartarlo; los demás siguen sincronizándose.</p></div><span class="badge badge-red">${blocked.length}</span></div><div class="mt-4 space-y-3">${blocked.map(renderQueueEntry).join("")}</div></section>` : ""}${state.pending.some((item) => item.status === "pending") ? `<section class="card"><div class="flex items-center justify-between gap-3"><div><h2 class="font-extrabold">Guardados en este teléfono</h2><p class="mt-1 text-sm text-slate-500">Se enviarán con el mismo folio al recuperar la conexión.</p></div><button data-action="sync" class="btn-secondary" ${!isOnline() || state.syncing ? "disabled" : ""}>Enviar ahora</button></div>${state.pending.filter((item) => item.status === "pending").map(renderQueueEntry).join("")}</section>` : ""}</div>`;
 }
 
 function participantOptions(filter = "all", selected = "", onlyActive = false) {
@@ -1103,28 +1156,46 @@ function renderTransactionsTable(rows, allowCancel = false) {
   }).join("")}</tbody></table></div>`;
 }
 
-function whatsappLink(person) {
-  const due = participantDues(person);
-  if (!due.savingsPending && due.loanTotal <= 0.01) { toast("Esta persona no tiene nada pendiente por cobrar.", "info"); return; }
+function whatsappLink(person, message = null) {
   let phone = state.contactPhones[person.id] || "";
   if (!phone) {
-    const phoneInput = window.prompt(`Escribe el número de WhatsApp de ${person.nombre}, con lada de país (solo números). Se guardará solo en este teléfono.`);
-    if (!phoneInput) return;
-    phone = phoneInput.replace(/\D/g, "");
+    const entered = window.prompt(`Escribe el número de WhatsApp de ${person.nombre}, con lada de país (solo números).`);
+    if (!entered) return;
+    phone = entered.replace(/\D/g, "");
     if (phone.length < 10 || phone.length > 15) { toast("Escribe un número con lada de país, por ejemplo 5215512345678.", "error"); return; }
-    saveContactPhone(person.id, phone).then((saved) => toast(saved ? "Teléfono guardado en este dispositivo." : "No se pudo guardar el teléfono en este dispositivo. El recordatorio se abrirá, pero tendrás que volver a capturarlo después.", saved ? "success" : "error"));
+    saveContactPhone(person.id, phone).then((saved) => toast(saved ? "Teléfono guardado en este dispositivo." : "No se pudo guardar el teléfono en este dispositivo.", saved ? "success" : "error"));
   }
-  const hour = Number(new Intl.DateTimeFormat("en-US", { hour: "2-digit", hourCycle: "h23", timeZone: "America/Mexico_City" }).format(new Date()));
-  const greeting = hour >= 5 && hour < 12 ? "buenos días" : hour >= 12 && hour < 19 ? "buenas tardes" : "buenas noches";
-  const lines = [];
-  if (due.savingsPending) lines.push(`Te recordamos tu aportación a la caja (${due.frequency === "weekly" ? "cada semana" : "cada 15 días"}), si ya te corresponde. Cuando la entregues, la anotamos con gusto.`);
-  if (due.loanTotal > 0.01) {
-    if (due.loanTotal - due.interest <= 0.01 && due.interest > 0.01) lines.push(`Quedan ${money(due.interest)} de réditos pendientes por pagar.`);
-    else lines.push(`Tienes ${money(due.loanTotal)} pendiente de tus préstamos${due.interest > 0.01 ? `, incluidos ${money(due.interest)} de réditos` : ""}.`);
-  }
-  const kind = due.savingsPending && due.loanTotal > 0.01 ? "Caja y réditos" : due.savingsPending ? "Caja de ahorro" : "Réditos";
-  const message = `Hola, ${greeting}, ${person.nombre} 😊\n\n${kind}: ${lines.join(" ")}\n\nCuando puedas, ¿nos apoyas con este pendiente? Si ya lo atendiste, puedes ignorar este mensaje. ¡Gracias! 🙌`;
-  window.open(`https://wa.me/${phone}?text=${encodeURIComponent(message)}`, "_blank", "noopener,noreferrer");
+  const body = message || `Hola, ${person.nombre}.`;
+  const url = `https://wa.me/${phone}?text=${encodeURIComponent(body)}`;
+  const popup = window.open(url, "_blank", "noopener,noreferrer");
+  if (!popup) window.location.href = url;
+}
+
+function dueReminderMessage(person) {
+  const due = participantDues(person);
+  const parts = [];
+  if (due.savingsPending) parts.push(`Tu aportación ${frequencyLabel(person).toLowerCase()} corresponde al periodo ${dateText(due.week.start)}–${dateText(due.week.end)}.`);
+  if (due.loanTotal > 0.01) parts.push(`Tienes ${money(due.loanTotal)} pendiente de tus préstamos${due.interest > 0.01 ? `, incluidos ${money(due.interest)} de intereses` : ""}.`);
+  return `Hola, ${person.nombre} 😊\n\nTe recordamos con gusto: ${parts.join(" ")}\n\nCuando puedas, ¿nos apoyas con este pendiente? Si ya lo atendiste, puedes ignorar este mensaje. ¡Gracias! 🙌`;
+}
+
+function whatsappTemplates(person) {
+  const transactions = state.transactions.filter((tx) => tx.participante_id === person.id && !tx.anulado);
+  const savings = transactions.filter((tx) => tx.tipo_movimiento === "ahorro_semanal").reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+  const activeLoans = state.loans.filter((loan) => loan.participante_id === person.id && loan.estado === "activo");
+  const debt = activeLoans.reduce((sum, loan) => sum + loanBalance(loan), 0);
+  return [
+    { title: "Saludo", text: `Hola, ${person.nombre} 😊\n\nEspero que estés muy bien. Te mando un saludo y quedo al pendiente. ¡Que tengas un excelente día!` },
+    { title: "Aviso general", text: `Hola, ${person.nombre} 😊\n\nTe escribo para compartirte un aviso de la caja. Cuando tengas oportunidad, por favor comunícate conmigo. ¡Gracias!` },
+    { title: "Estado de cuenta", text: `Hola, ${person.nombre} 😊\n\nTe comparto un resumen de tus movimientos registrados:\nAportaciones a la caja: ${money(savings)}\nPréstamos pendientes: ${money(debt)}\n\nSi ves algún dato que debamos revisar, avísame y lo comprobamos.` }
+  ];
+}
+
+function renderWhatsappTemplateModal() {
+  const person = state.people.find((row) => row.id === state.whatsappPersonId);
+  if (!person) return "";
+  const templates = whatsappTemplates(person);
+  return `<div class="modal-backdrop whatsapp-backdrop" data-whatsapp-backdrop><section class="whatsapp-modal" role="dialog" aria-modal="true" aria-labelledby="whatsapp-title"><div class="flex items-start justify-between gap-3"><div><p class="eyebrow">Mensaje para ${h(person.nombre)}</p><h2 id="whatsapp-title" class="text-xl font-extrabold">Elige un mensaje</h2></div><button class="icon-button" data-action="close-whatsapp" aria-label="Cerrar">${icon("close", 19)}</button></div><p class="mt-2 text-sm text-slate-500">Se abrirá WhatsApp con el texto listo para revisar y enviar.</p><div class="mt-4 space-y-2">${templates.map((item, index) => `<button class="whatsapp-template" data-action="whatsapp-template" data-person="${h(person.id)}" data-template="${index}"><strong>${h(item.title)}</strong><span>${h(item.text.split("\n")[0])}</span></button>`).join("")}</div></section></div>`;
 }
 
 function renderContactHistory(transactions, person) {
@@ -1141,6 +1212,46 @@ function renderContactHistory(transactions, person) {
   }).join("")}</div>`;
 }
 
+
+function renderPersonalCalendar() {
+  const person = state.people.find((row) => row.id === state.calendarPersonId);
+  if (!person) return `<section class="empty-season"><h2>No encontramos ese contacto</h2><button class="btn-secondary mt-4" data-action="calendar-contact-back">Volver a Contactos</button></section>`;
+  const history = state.transactions
+    .filter((tx) => tx.participante_id === person.id && !tx.anulado && ["ahorro_semanal", "abono_prestamo"].includes(tx.tipo_movimiento) && tx.fecha_operacion)
+    .sort((a, b) => String(b.fecha_operacion).localeCompare(String(a.fecha_operacion)) || String(b.creado_at).localeCompare(String(a.creado_at)));
+  const byDate = new Map();
+  history.forEach((tx) => byDate.set(tx.fecha_operacion, [...(byDate.get(tx.fecha_operacion) || []), tx]));
+  const currentMonth = todayMx().slice(0, 7);
+  const firstMonth = history.length ? history[history.length - 1].fecha_operacion.slice(0, 7) : currentMonth;
+  const months = [];
+  for (let cursor = new Date(`${firstMonth}-01T12:00:00Z`); cursor.toISOString().slice(0, 7) <= currentMonth; cursor.setUTCMonth(cursor.getUTCMonth() + 1)) {
+    months.push(cursor.toISOString().slice(0, 7));
+  }
+  const calendars = months.reverse().map((month) => {
+    const [year, monthNumber] = month.split("-").map(Number);
+    const offset = new Date(Date.UTC(year, monthNumber - 1, 1)).getUTCDay();
+    const days = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+    const cells = Array.from({ length: offset }, () => '<span class="contact-calendar-day blank" aria-hidden="true"></span>');
+    for (let day = 1; day <= days; day += 1) {
+      const date = `${month}-${String(day).padStart(2, "0")}`;
+      const transactions = byDate.get(date) || [];
+      const savings = transactions.filter((tx) => tx.tipo_movimiento === "ahorro_semanal").reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+      const loanPayment = transactions.filter((tx) => tx.tipo_movimiento === "abono_prestamo").reduce((sum, tx) => sum + Number(tx.monto || 0), 0);
+      const tone = savings && loanPayment ? "mixed" : savings ? "savings" : loanPayment ? "loan" : "";
+      const title = transactions.length ? `${dateText(date)} · Caja ${money(savings)} · Préstamos ${money(loanPayment)}` : dateText(date);
+      cells.push(`<span class="contact-calendar-day ${tone}" title="${h(title)}"><strong>${day}</strong>${transactions.length ? `<small>${money(savings + loanPayment)}</small>` : ""}</span>`);
+    }
+    const label = new Intl.DateTimeFormat("es-MX", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(`${month}-01T12:00:00Z`));
+    return `<article class="contact-calendar-month"><h3>${h(label)}</h3><div class="contact-calendar-grid">${["D", "L", "M", "M", "J", "V", "S"].map((day) => `<span class="contact-calendar-weekday">${day}</span>`).join("")}${cells.join("")}</div></article>`;
+  }).join("");
+  const totals = history.reduce((result, tx) => {
+    if (tx.tipo_movimiento === "ahorro_semanal") result.savings += Number(tx.monto || 0);
+    else result.loans += Number(tx.monto || 0);
+    return result;
+  }, { savings: 0, loans: 0 });
+  return `<div class="space-y-4"><section class="card"><button class="btn-quiet" data-action="calendar-contact-back">${icon("arrow", 17)} Volver a Contactos</button><div class="mt-3"><p class="eyebrow">Aportaciones y pagos</p><h2 class="text-2xl font-extrabold">${h(person.nombre)}</h2><p class="mt-1 text-sm text-slate-500">Fechas registradas durante toda la historia de esta caja y sus temporadas anteriores.</p></div><div class="calendar-legend mt-4"><span><i class="legend-dot legend-mint"></i>Aportación a la caja</span><span><i class="legend-dot legend-gold"></i>Pago de préstamo</span></div><div class="calendar-totals mt-4"><div><span>Aportaciones</span><strong>${money(totals.savings)}</strong></div><div><span>Pagos de préstamos</span><strong>${money(totals.loans)}</strong></div></div></section>${history.length ? `<section class="contact-calendar-list">${calendars}</section>` : `<section class="empty-season"><h2>Sin fechas registradas</h2><p>Cuando se anote una aportación o un pago de préstamo, aparecerá aquí.</p></section>`}${history.length ? `<section class="card"><h3 class="font-extrabold">Movimientos marcados</h3><div class="mt-3 space-y-2">${history.map((tx) => `<div class="movement-row"><div><p class="font-semibold">${h(movementLabels[tx.tipo_movimiento] || tx.tipo_movimiento)}</p><p class="mt-1 text-sm text-slate-500">${dateText(tx.fecha_operacion)} · ${h(cycleName(state.cycles.find((cycle) => cycle.id === tx.ciclo_id)))}</p></div><strong>${money(tx.monto)}</strong></div>`).join("")}</div></section>` : ""}</div>`;
+}
+
 function renderPeople() {
   const cycleId = selectedCycle()?.id;
   const query = state.personSearch.toLocaleLowerCase("es").trim();
@@ -1155,14 +1266,13 @@ function renderPeople() {
     const selected = state.selectedPersonId === person.id;
     const phone = state.contactPhones[person.id];
     const dueBadge = due.type ? `<span class="badge ${due.type === "Caja y réditos" ? "badge-both" : due.type === "Caja de ahorro" ? "badge-green" : "badge-amber"}">${due.type}</span>` : "";
-    const frequencyControl = person.tipo === "socio" ? `<label class="field-label mt-4">Frecuencia de recordatorio<select id="contact-frequency" class="field" data-person="${h(person.id)}"><option value="weekly" ${contactFrequency(person) === "weekly" ? "selected" : ""}>Cada semana</option><option value="fortnightly" ${contactFrequency(person) === "fortnightly" ? "selected" : ""}>Cada 15 días</option><option value="flexible" ${contactFrequency(person) === "flexible" ? "selected" : ""}>Flexible, sin aviso automático</option></select></label>` : "";
-    const calendar = state.calendarPersonId === person.id ? contactCalendar(person, selectedCycle()) : "";
-    return `<article class="contact-card ${person.tipo === "externo" ? "external" : ""} ${selected ? "expanded" : ""}"><button class="contact-heading" data-action="toggle-person" data-id="${h(person.id)}" aria-expanded="${selected}"><span class="min-w-0"><strong class="block truncate text-base">${h(person.nombre)}</strong><span class="mt-2 flex flex-wrap items-center gap-2">${person.tipo === "externo" ? '<span class="badge badge-amber">No participa en caja</span>' : '<span class="badge badge-green">Socio</span>'}${dueBadge}</span><span class="mt-2 block truncate text-sm text-slate-500">${h(phone || "Sin teléfono")}</span></span><span class="shrink-0 text-right">${balance > 0.01 ? `<strong class="block text-lg">${money(balance)}</strong><span class="text-sm text-slate-500">por cobrar</span>` : `<span class="badge badge-gray">Al corriente</span>`}</span></button>${selected ? `<div class="contact-details"><div class="flex flex-wrap gap-2">${person.tipo === "socio" || loans.length ? `<button class="btn-primary" data-action="collect-person" data-person="${h(person.id)}">${person.tipo === "socio" ? "Registrar ingreso o pago" : "Registrar pago"}</button>` : `<button class="btn-primary" data-action="loan-person" data-person="${h(person.id)}">Prestar dinero</button>`}<button class="btn-secondary" data-action="whatsapp" data-person="${h(person.id)}">${icon("message",16)} WhatsApp</button>${person.tipo === "socio" ? `<button class="btn-secondary" data-action="toggle-calendar" data-person="${h(person.id)}">${icon("calendar", 16)} ${state.calendarPersonId === person.id ? "Ocultar calendario" : "Ver calendario"}</button>` : ""}</div>${frequencyControl}<h3 class="mt-5 font-extrabold">Movimientos de ${h(person.nombre)}</h3><p class="mt-1 text-xs text-slate-500">Agrupados por mes, del más reciente al más antiguo.</p>${renderContactHistory(transactions, person)}${calendar}</div>` : ""}</article>`;
+    const frequencyControl = person.tipo === "socio" ? `<div class="frequency-row mt-4"><div><span>Tipo de nómina</span><strong>${frequencyLabel(person)}</strong></div><button class="icon-button frequency-edit" data-action="edit-frequency" data-person="${h(person.id)}" aria-label="Editar tipo de nómina">${icon("edit", 17)}</button></div>${state.frequencyEditorPersonId === person.id ? `<label class="field-label mt-3">Tipo de nómina<select id="contact-frequency" class="field" data-person="${h(person.id)}" ${state.frequencySavingId === person.id ? "disabled" : ""} required><option value="semanal" ${person.frecuencia_aportacion !== "quincenal" ? "selected" : ""}>Semanal</option><option value="quincenal" ${person.frecuencia_aportacion === "quincenal" ? "selected" : ""}>Quincenal</option></select></label>` : ""}` : "";
+
+    return `<article class="contact-card ${person.tipo === "externo" ? "external" : ""} ${selected ? "expanded" : ""}"><button class="contact-heading" data-action="toggle-person" data-id="${h(person.id)}" aria-expanded="${selected}"><span class="min-w-0"><strong class="block truncate text-base">${h(person.nombre)}</strong><span class="mt-2 flex flex-wrap items-center gap-2">${person.tipo === "externo" ? '<span class="badge badge-amber">No participa en caja</span>' : '<span class="badge badge-green">Socio</span>'}${dueBadge}</span><span class="mt-2 block truncate text-sm text-slate-500">${h(phone || "Sin teléfono")}</span></span><span class="shrink-0 text-right">${balance > 0.01 ? `<strong class="block text-lg">${money(balance)}</strong><span class="text-sm text-slate-500">por cobrar</span>` : `<span class="badge badge-gray">Al corriente</span>`}</span></button>${selected ? `<div class="contact-details"><div class="flex flex-wrap gap-2">${person.tipo === "socio" || loans.length ? `<button class="btn-primary" data-action="collect-person" data-person="${h(person.id)}">${person.tipo === "socio" ? "Registrar ingreso o pago" : "Registrar pago"}</button>` : `<button class="btn-primary" data-action="loan-person" data-person="${h(person.id)}">Prestar dinero</button>`}<button class="btn-secondary" data-action="whatsapp" data-person="${h(person.id)}">${icon("message",16)} WhatsApp</button>${person.tipo === "socio" ? `<button class="btn-secondary" data-action="open-contact-calendar" data-person="${h(person.id)}">${icon("calendar", 16)} Ver calendario</button>` : ""}</div>${frequencyControl}<h3 class="mt-5 font-extrabold">Movimientos de ${h(person.nombre)}</h3><p class="mt-1 text-xs text-slate-500">Agrupados por mes, del más reciente al más antiguo.</p>${renderContactHistory(transactions, person)}</div>` : ""}</article>`;
   }).join("");
   const withMovementsCount = state.people.filter((person) => state.transactions.some((tx) => tx.participante_id === person.id)).length;
-  return `<div class="space-y-4"><section class="card"><p class="text-sm text-slate-600">Toca una persona para consultar sus movimientos, su calendario y sus pagos pendientes.</p>${state.showPersonForm ? `<form id="person-form" class="person-form mt-5"><label class="field-label">Nombre completo<input class="field" name="name" maxlength="200" required placeholder="Nombre de la persona" /></label><label class="field-label">Teléfono de WhatsApp<input class="field" name="phone" type="tel" inputmode="tel" maxlength="20" required placeholder="Con lada de país" /></label><p class="text-sm text-slate-500">Al agregarlo, participa en la caja. El teléfono se guarda solo en este teléfono.</p><div class="flex gap-2"><button class="btn-primary" type="submit" ${!isOnline() && !state.isDemo || state.syncing ? "disabled" : ""}>Guardar socio</button><button class="btn-secondary" type="button" data-action="toggle-person-form">Cancelar</button></div></form>` : ""}</section><section class="card"><div class="flex flex-wrap items-end justify-between gap-3"><form id="search-person-form" class="search-form"><label class="search-box">${icon("search", 19)}<input name="query" type="search" value="${h(state.personSearch)}" placeholder="Buscar socio o teléfono" aria-label="Buscar contacto" /></label></form><button class="btn-secondary" data-action="general-movements">Movimientos generales</button></div><div class="mt-4 flex flex-wrap gap-2"><button class="filter-chip ${state.personFilter === "all" ? "active" : ""}" data-action="person-filter" data-filter="all">Todos (${state.people.length})</button><button class="filter-chip ${state.personFilter === "with-movements" ? "active" : ""}" data-action="person-filter" data-filter="with-movements">Con movimientos (${withMovementsCount})</button></div><div class="mt-4 space-y-3">${personRows || emptyState("No encontramos contactos con ese nombre.")}</div></section></div>`;
+  return `<div class="space-y-4"><section class="card"><p class="text-sm text-slate-600">Toca una persona para consultar sus movimientos, su calendario y sus pagos pendientes.</p>${state.showPersonForm ? `<form id="person-form" class="person-form mt-5"><label class="field-label">Nombre completo<input class="field" name="name" maxlength="200" required placeholder="Nombre de la persona" /></label><label class="field-label">Teléfono de WhatsApp<input class="field" name="phone" type="tel" inputmode="tel" maxlength="20" required placeholder="Con lada de país" /></label><label class="field-label">Tipo de nómina<select class="field" name="frequency" required><option value="semanal" selected>Semanal</option><option value="quincenal">Quincenal</option></select></label><p class="text-sm text-slate-500">Al agregarlo, participa en la caja. El teléfono se guarda solo en este teléfono.</p><div class="flex gap-2"><button class="btn-primary" type="submit" ${!isOnline() && !state.isDemo || state.syncing ? "disabled" : ""}>Guardar socio</button><button class="btn-secondary" type="button" data-action="toggle-person-form">Cancelar</button></div></form>` : ""}</section><section class="card"><div class="flex flex-wrap items-end justify-between gap-3"><form id="search-person-form" class="search-form"><label class="search-box">${icon("search", 19)}<input name="query" type="search" value="${h(state.personSearch)}" placeholder="Buscar socio o teléfono" aria-label="Buscar contacto" /></label></form><button class="btn-secondary" data-action="general-movements">Movimientos generales</button></div><div class="mt-4 flex flex-wrap gap-2"><button class="filter-chip ${state.personFilter === "all" ? "active" : ""}" data-action="person-filter" data-filter="all">Todos (${state.people.length})</button><button class="filter-chip ${state.personFilter === "with-movements" ? "active" : ""}" data-action="person-filter" data-filter="with-movements">Con movimientos (${withMovementsCount})</button></div><div class="mt-4 space-y-3">${personRows || emptyState("No encontramos contactos con ese nombre.")}</div></section></div>`;
 }
-
 function renderLoans() {
   const cycle = selectedCycle();
   const hasLoanPending = state.pending.some((item) => item.action === "loan" && item.payload.p_ciclo_id === cycle?.id);
@@ -1170,19 +1280,19 @@ function renderLoans() {
   const open = loans.filter((loan) => loanBalance(loan) > 0.01);
   const rows = open.map((loan) => { const person = state.people.find((row) => row.id === loan.participante_id); const due = participantDues(person, cycle); return `<article class="loan-card ${person?.tipo === "externo" ? "external" : ""}"><div class="flex flex-wrap items-start justify-between gap-3"><div><h3 class="text-lg font-extrabold">${h(participantName(loan.participante_id))}</h3><div class="mt-2 flex flex-wrap gap-2">${person?.tipo === "externo" ? '<span class="badge badge-amber">No participa en caja</span>' : '<span class="badge badge-green">Socio</span>'}<span class="badge badge-gray">5% cada 15 días</span></div><p class="mt-2 text-sm text-slate-500">Entregado ${dateText(loan.fecha_desembolso)}</p></div><span class="badge badge-amber">Por cobrar</span></div><div class="loan-numbers mt-4"><div><span>Capital inicial</span><strong>${money(loan.capital_original)}</strong></div><div><span>Réditos actuales</span><strong>${money(loanInterestBalance(loan))}</strong></div><div><span>Falta por pagar</span><strong>${money(loanBalance(loan))}</strong></div></div><div class="mt-4 flex flex-wrap gap-2"><button class="btn-primary" data-action="collect-person" data-person="${h(loan.participante_id)}" data-loan="${h(loan.id)}">Registrar pago</button>${due.loanTotal > 0.01 ? `<button class="btn-secondary" data-action="whatsapp" data-person="${h(loan.participante_id)}">${icon("message", 17)} Recordar</button>` : ""}</div></article>`; }).join("");
   const newContact = state.loanPersonChoice === "__new__";
-  return `<div class="grid gap-5 xl:grid-cols-[360px_minmax(0,1fr)]">
-    <section class="card"><p class="text-xs font-bold uppercase tracking-wide text-teal-700">Nuevo préstamo</p><h2 class="mt-1 text-xl font-extrabold">Prestar dinero</h2><p class="mt-2 text-sm leading-6 text-slate-500">Se calcula 5% cada 15 días completos sobre el capital que siga pendiente. Los pagos a capital reducen los réditos siguientes. No hace falta definir un plazo fijo.</p>
+  return `<div class="grid gap-5">
+    ${state.showLoanForm ? `<section class="card"><p class="text-xs font-bold uppercase tracking-wide text-teal-700">Nuevo préstamo</p><h2 class="mt-1 text-xl font-extrabold">Prestar dinero</h2><p class="mt-2 text-sm leading-6 text-slate-500">Se calcula 5% cada 15 días completos sobre el capital que siga pendiente. Los pagos a capital reducen los réditos siguientes. No hace falta definir un plazo fijo.</p>
       ${!cycle ? `<p class="info-banner mt-4">La temporada se abrirá al confirmar la primera operación. Necesitas conexión para crear un préstamo.</p>` : ""}
       <form id="loan-form" class="mt-5 space-y-4">
-        <label class="field-label">¿A quién se lo prestas?<select class="field" name="person_choice" id="loan-person-choice" required><option value="">Elige un contacto</option>${participantOptions("all", "", true)}<option value="__new__" ${newContact ? "selected" : ""}>Agregar contacto externo</option></select></label>
+        <fieldset class="loan-recipient-picker"><legend class="field-label">¿A quién se lo prestas?</legend><div class="loan-recipient-list">${activePeople().map((person) => `<label class="loan-recipient-option"><input type="radio" name="person_choice" value="${h(person.id)}" ${state.loanPersonChoice === person.id ? "checked" : ""} required /><span class="loan-recipient-avatar">${h(person.nombre.slice(0, 1).toUpperCase())}</span><span class="loan-recipient-copy"><strong>${h(person.nombre)}</strong><small>${person.tipo === "externo" ? "No participa en caja" : "Socio"}</small></span></label>`).join("")}<label class="loan-recipient-option loan-recipient-new"><input type="radio" name="person_choice" value="__new__" ${newContact ? "checked" : ""} required /><span class="loan-recipient-avatar">+</span><span class="loan-recipient-copy"><strong>Agregar contacto externo</strong><small>No participa en caja</small></span></label></div></fieldset>
         <div id="loan-new-contact" class="space-y-4 ${newContact ? "" : "hidden"}"><p class="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">Se agregará con la etiqueta “No participa en caja”.</p><label class="field-label">Nombre<input class="field" name="new_name" maxlength="200" ${newContact ? "required" : ""} placeholder="Nombre del contacto" /></label><label class="field-label">Teléfono de WhatsApp<input class="field" name="new_phone" type="tel" inputmode="tel" maxlength="20" placeholder="Con lada de país" /></label></div>
         <label class="field-label">Cantidad a prestar${moneyField("capital", null, { required: true, placeholder: "0.00", extra: `maxlength="16" aria-label="Cantidad a prestar en pesos"` })}</label>
-        <label class="field-label">Fecha de entrega (sábado)<input class="field" name="date" type="date" value="${lastSaturdayOnOrBefore()}" min="${cycle?.fecha_inicio || ""}" max="${todayMx()}" required /></label>
+        <label class="field-label">Fecha de entrega<input class="field" name="date" type="date" value="${todayMx()}" min="${cycle?.fecha_inicio || ""}" max="${todayMx()}" required /><span class="field-hint">La fecha se llena con hoy. Para guardar un préstamo, selecciona un sábado.</span></label>
         <label class="field-label">Forma de entrega<select class="field" name="method"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option></select></label>
         <button class="btn-primary w-full" type="submit" ${(!isOnline() && !state.isDemo) || state.syncing || hasLoanPending ? "disabled" : ""}>Confirmar préstamo</button>
         ${hasLoanPending ? `<p class="rounded-xl bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">Hay un préstamo pendiente de confirmar. Espera a que sincronice o revisa el folio guardado antes de intentar otro.</p>` : ""}
       </form>
-    </section>
+    </section>` : ""}
     <section class="card"><div class="mb-4"><h2 class="text-lg font-extrabold">Ver préstamos activos</h2><p class="text-sm text-slate-600">Consulta el saldo pendiente y registra los pagos.</p></div>${rows ? `<div class="space-y-3">${rows}</div>` : emptyState("No hay préstamos por cobrar.")}${loans.some((loan) => loanBalance(loan) <= 0.01) ? `<details class="mt-5"><summary class="cursor-pointer text-sm font-bold text-slate-600">Préstamos pagados (${loans.filter((loan) => loanBalance(loan) <= 0.01).length})</summary><div class="mt-3 space-y-2">${loans.filter((loan) => loanBalance(loan) <= 0.01).map((loan) => `<p class="rounded-xl bg-slate-50 p-3 text-sm">${h(participantName(loan.participante_id))} · ${dateText(loan.fecha_desembolso)} · ${money(loan.capital_original + loan.interes_total)}</p>`).join("")}</div></details>` : ""}</section>
   </div>`;
 }
@@ -1317,6 +1427,7 @@ function renderView() {
   switch (state.view) {
     case "movimientos": return renderMovementForm();
     case "calendario": return renderGlobalCalendar();
+    case "calendario-contacto": return renderPersonalCalendar();
     case "alertas": return renderAlerts();
     case "personas": return renderPeople();
     case "prestamos": return renderLoans();
@@ -1764,25 +1875,27 @@ async function createPerson(form) {
   const data = new FormData(form);
   const name = String(data.get("name") || "").trim();
   const phone = String(data.get("phone") || "").replace(/\D/g, "");
+  const frequency = String(data.get("frequency") || "");
   if (!state.isDemo && state.loading) { toast("Espera a que termine la actualización antes de agregar un contacto.", "info"); return; }
   if (!name) { toast("Escribe el nombre de la persona.", "error"); return; }
+  if (!["semanal", "quincenal"].includes(frequency)) { toast("Elige si la aportación será semanal o quincenal.", "error"); return; }
   if (phone && (phone.length < 10 || phone.length > 15)) { toast("Revisa el teléfono e incluye la lada del país. Usa solo entre 10 y 15 dígitos.", "error"); return; }
   if (state.people.some((person) => normalizedPersonName(person.nombre) === normalizedPersonName(name))) { toast("Ya hay un contacto con ese nombre. Búscalo en la lista para evitar duplicarlo.", "error"); return; }
   if (state.isDemo) {
-    const person = { id: crypto.randomUUID(), owner_id: state.user.id, nombre: name, tipo: "socio", estatus: "activo", limite_credito: 0 };
+    const person = { id: crypto.randomUUID(), owner_id: state.user.id, nombre: name, tipo: "socio", estatus: "activo", limite_credito: 0, frecuencia_aportacion: frequency };
     state.people.push(person);
     if (phone) state.contactPhones[person.id] = phone;
     toast("Socio agregado solo a los datos de prueba.", "success"); form.reset(); state.showPersonForm = false; renderShell(); return;
   }
   if (!isOnline()) { toast("Conéctate para guardar una persona.", "error"); return; }
   let person;
-  try { person = await createContactViaRpc({ name, type: "socio", limit: 0 }); }
+  try { person = await createContactViaRpc({ name, type: "socio", limit: 0, frequency }); }
   catch (error) {
     if (isNetworkError(error)) {
       await refreshData();
       const found = state.people.find((row) => row.tipo === "socio" && normalizedPersonName(row.nombre) === normalizedPersonName(name));
       if (found) {
-        await clearContactAttempt(state.user.id, name, "socio", 0);
+        await clearContactAttempt(state.user.id, name, "socio", 0, frequency);
         toast("El contacto ya aparece en la lista. No hace falta volver a guardarlo.", "info");
         return;
       }
@@ -1966,6 +2079,7 @@ async function logout() {
 
 function handleClick(event) {
   if (event.target.matches("[data-drawer-backdrop]")) { state.menuOpen = false; renderShell(); return; }
+  if (event.target.matches("[data-whatsapp-backdrop]")) { state.whatsappPersonId = null; renderShell(); return; }
   const button = event.target.closest("[data-action]");
   if (!button) return;
   const action = button.dataset.action;
@@ -2000,6 +2114,7 @@ function handleClick(event) {
   if (action === "cancel-tx") { cancelTransaction(button.dataset.id, button); return; }
   if (action === "close-cycle") { state.view = "temporadas"; renderShell(); return; }
   if (action === "toggle-person-form") { state.showPersonForm = !state.showPersonForm; renderShell(); return; }
+  if (action === "toggle-loan-form") { state.showLoanForm = !state.showLoanForm; if (!state.showLoanForm) state.loanPersonChoice = ""; renderShell(); return; }
   if (action === "collection-back") { state.view = state.collectionReturnView || "alertas"; state.collectionPersonId = null; state.selectedLoanForPayment = null; state.collectionDate = null; renderShell(); return; }
   if (action === "collect-person") {
     const person = state.people.find((row) => row.id === button.dataset.person);
@@ -2010,8 +2125,14 @@ function handleClick(event) {
     state.collectionDate = null;
     state.view = "cobrar"; state.menuOpen = false; renderShell(); return;
   }
-  if (action === "loan-person") { state.loanPersonChoice = button.dataset.person; state.view = "prestamos"; state.menuOpen = false; renderShell(); return; }
-  if (action === "whatsapp") { const person = state.people.find((row) => row.id === button.dataset.person); if (person) whatsappLink(person, Number(button.dataset.amount)); return; }
+  if (action === "loan-person") { state.loanPersonChoice = button.dataset.person; state.showLoanForm = true; state.view = "prestamos"; state.menuOpen = false; renderShell(); return; }
+  if (action === "whatsapp") { state.whatsappPersonId = button.dataset.person; renderShell(); return; }
+  if (action === "remind-whatsapp") { const person = state.people.find((row) => row.id === button.dataset.person); if (person) whatsappLink(person, dueReminderMessage(person)); return; }
+  if (action === "whatsapp-template") { const person = state.people.find((row) => row.id === button.dataset.person); const template = person ? whatsappTemplates(person)[Number(button.dataset.template)] : null; if (person && template) whatsappLink(person, template.text); state.whatsappPersonId = null; renderShell(); return; }
+  if (action === "close-whatsapp") { state.whatsappPersonId = null; renderShell(); return; }
+  if (action === "edit-frequency") { state.frequencyEditorPersonId = state.frequencyEditorPersonId === button.dataset.person ? null : button.dataset.person; renderShell(); return; }
+  if (action === "open-contact-calendar") { state.calendarPersonId = button.dataset.person; state.view = "calendario-contacto"; renderShell(); return; }
+  if (action === "calendar-contact-back") { state.view = "personas"; state.selectedPersonId = state.calendarPersonId; renderShell(); return; }
   if (action === "toggle-person") { state.selectedPersonId = state.selectedPersonId === button.dataset.id ? null : button.dataset.id; if (!state.selectedPersonId) state.calendarPersonId = null; renderShell(); return; }
   if (action === "person-filter") { state.personFilter = button.dataset.filter || "all"; renderShell(); return; }
   if (action === "toggle-calendar") { state.selectedPersonId = button.dataset.person; state.calendarPersonId = state.calendarPersonId === button.dataset.person ? null : button.dataset.person; renderShell(); return; }
@@ -2101,7 +2222,7 @@ authScreen.addEventListener("click", handleClick);
 authScreen.addEventListener("submit", handleSubmit);
 appScreen.addEventListener("change", (event) => {
   if (event.target.matches("#movement-kind")) personForKind(event.target.value);
-  if (event.target.matches("#loan-person-choice")) {
+  if (event.target.matches('[name="person_choice"]')) {
     state.loanPersonChoice = event.target.value;
     const block = document.querySelector("#loan-new-contact");
     const name = document.querySelector('[name="new_name"]');
@@ -2111,7 +2232,7 @@ appScreen.addEventListener("change", (event) => {
   if (event.target.matches("#statement-month")) { state.selectedStatementMonth = event.target.value; renderShell(); }
   if (event.target.matches("#calendar-cycle")) { state.calendarCycleId = event.target.value; state.calendarWeek = ""; state.calendarMonth = ""; renderShell(); }
   if (event.target.matches("#calendar-month")) { state.calendarMonth = event.target.value; renderShell(); }
-  if (event.target.matches("#contact-frequency")) { setContactFrequency(event.target.dataset.person, event.target.value); renderShell(); }
+  if (event.target.matches("#contact-frequency")) { updateContactFrequency(event.target.dataset.person, event.target.value); }
   if (event.target.matches("#movement-loan")) {
     const chosen = event.target.selectedOptions[0]?.dataset.person;
     const person = document.querySelector("#movement-person");

@@ -190,3 +190,40 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .finance-card { padding: 15px; }
   .balance-card { border-radius: 23px; padding: 20px 18px 16px; }
 }
+.modal-backdrop { position: fixed; inset: 0; z-index: 80; display: grid; align-items: end; justify-items: center; background: rgba(14,32,24,.42); padding: 12px; }
+.whatsapp-modal { width: min(100%, 520px); max-height: min(86vh, 680px); overflow-y: auto; border: 1px solid #e4ebe6; border-radius: 24px; background: #fff; padding: 20px; box-shadow: 0 20px 60px rgba(14,32,24,.2); }
+.whatsapp-template { display: flex; width: 100%; min-height: 64px; flex-direction: column; align-items: flex-start; justify-content: center; gap: 5px; border: 1px solid #e5ebe7; border-radius: 15px; background: #fbfdfb; padding: 12px 14px; text-align: left; }
+.whatsapp-template:hover { border-color: #a2d8bd; background: #f1faf4; }
+.whatsapp-template strong { color: #194b37; font-size: 14px; }
+.whatsapp-template span { display: block; width: 100%; overflow: hidden; color: #738078; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.frequency-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #e5ebe7; border-radius: 14px; background: #f8fbf9; padding: 10px 12px; }
+.frequency-row > div { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.frequency-row span { color: #76837b; font-size: 11px; }
+.frequency-row strong { color: #214a38; font-size: 14px; }
+.frequency-edit { width: 38px; height: 38px; }
+.field-hint { display: block; margin-top: 5px; color: #718078; font-size: 12px; line-height: 1.45; }
+.loan-recipient-picker { min-width: 0; }
+.loan-recipient-list { display: grid; max-height: 260px; gap: 8px; overflow-y: auto; margin-top: 7px; padding: 2px 3px 5px; }
+.loan-recipient-option { position: relative; display: flex; min-height: 60px; align-items: center; gap: 11px; border: 1px solid #e3ebe6; border-radius: 15px; background: #fff; padding: 9px 12px; cursor: pointer; transition: border-color .15s ease, background .15s ease; }
+.loan-recipient-option:has(input:checked) { border-color: #28a57d; background: #effaf4; box-shadow: 0 0 0 2px #d6f1e3; }
+.loan-recipient-option input { width: 18px; height: 18px; flex: 0 0 auto; accent-color: #0f7656; }
+.loan-recipient-avatar { display: inline-flex; width: 36px; height: 36px; flex: 0 0 auto; align-items: center; justify-content: center; border-radius: 50%; background: #ddf5e9; color: #126247; font-weight: 800; }
+.loan-recipient-new .loan-recipient-avatar { background: #f0f4f1; font-size: 22px; }
+.loan-recipient-copy { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.loan-recipient-copy strong { overflow: hidden; color: #244836; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.loan-recipient-copy small { color: #78837c; font-size: 11px; }
+.contact-calendar-list { display: grid; gap: 12px; }
+.contact-calendar-month { min-width: 0; border: 1px solid #e3ebe6; border-radius: 18px; background: #fff; padding: 14px; box-shadow: 0 4px 14px rgba(22,54,41,.035); }
+.contact-calendar-month h3 { margin-bottom: 10px; color: #254b38; font-size: 15px; font-weight: 800; text-transform: capitalize; }
+.contact-calendar-grid { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 4px; }
+.contact-calendar-weekday { padding: 5px 0; color: #849087; font-size: 10px; font-weight: 800; text-align: center; }
+.contact-calendar-day { display: flex; min-width: 0; min-height: 42px; flex-direction: column; align-items: center; justify-content: center; gap: 1px; border: 1px solid #edf1ee; border-radius: 9px; background: #fff; color: #637269; font-size: 11px; }
+.contact-calendar-day.blank { border-color: transparent; background: transparent; }
+.contact-calendar-day small { max-width: 100%; overflow: hidden; color: #537866; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.contact-calendar-day.savings { border-color: #a5ddc0; background: #e2f6ea; color: #146246; }
+.contact-calendar-day.loan { border-color: #e7c878; background: #fff6df; color: #88600d; }
+.contact-calendar-day.mixed { border-color: #c6b6e7; background: #f0eaff; color: #5d438c; }
+@media (min-width: 640px) {
+  .modal-backdrop { align-items: center; }
+  .contact-calendar-list { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
