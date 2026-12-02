@@ -64,6 +64,7 @@ let sessionTransition = 0;
 let cancellingTransaction = false;
 let verifyingAccess = false;
 let enteringDemo = false;
+let authBootstrap = true;
 const contactCreatePromises = new Map();
 
 function h(value = "") {
@@ -2277,9 +2278,20 @@ supabase.auth.onAuthStateChange((event, session) => {
     renderPasswordRecovery();
     return;
   }
+  // Supabase emits INITIAL_SESSION with the browser's remembered token.
+  // It must never open private screens by itself; initialize() clears that
+  // local token and the user must submit the login form on each fresh load.
+  if (event === "INITIAL_SESSION" || authBootstrap) return;
   if (state.isDemo || enteringDemo) return;
+  if (event === "SIGNED_OUT") {
+    if (state.user || state.session) startSession(null);
+    return;
+  }
+  // Ignore a login made in another tab. The login form in this page handles
+  // its own signInWithPassword result and is the only path into the app.
+  if (!state.user) return;
   queueMicrotask(() => {
-    if (session?.user?.user_metadata?.must_change_password === true || session?.user?.id !== state.user?.id || !session) startSession(session);
+    if (session?.user?.user_metadata?.must_change_password === true || session?.user?.id !== state.user?.id || !session) startSession(session?.user?.id === state.user?.id ? session : null);
     else { state.session = session; state.user = session.user; }
   });
 });
@@ -2305,8 +2317,27 @@ async function verifyAccessOnReturn() {
 }
 
 async function initialize() {
-  const { data: initial } = await supabase.auth.getSession();
-  await startSession(initial.session);
+  try {
+    appScreen.classList.add("hidden");
+    if (state.passwordRecovery) {
+      // Recovery links carry a short lived session and must remain usable.
+      const { data, error } = await supabase.auth.getSession();
+      if (error) throw error;
+      await startSession(data.session);
+    } else {
+      renderLogin();
+      // Remove a session restored by the browser so opening the app cannot
+      // silently bypass the email/password screen. This is local sign-out only.
+      const { error } = await supabase.auth.signOut({ scope: "local" });
+      if (error) throw error;
+      await startSession(null);
+    }
+  } catch {
+    await startSession(null);
+    if (!state.passwordRecovery) renderLogin("No pudimos preparar el acceso. Recarga la página e inicia sesión de nuevo.");
+  } finally {
+    authBootstrap = false;
+  }
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 

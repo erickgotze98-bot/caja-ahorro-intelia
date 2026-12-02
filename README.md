@@ -4,7 +4,7 @@ Aplicación web privada para administrar ahorros y préstamos. Usa HTML, JavaScr
 
 ## Funciones
 
-- Inicio de sesión con Supabase Auth. Si el perfil exige cambio de contraseña, se bloquea la app hasta validar la contraseña actual y guardar una nueva.
+- Inicio de sesión con Supabase Auth en cada apertura de la página; una sesión que quedó guardada no abre la caja automáticamente. Si el perfil exige cambio de contraseña, se bloquea la app hasta validar la contraseña actual y guardar una nueva.
 - Recuperación de acceso por correo desde la pantalla de inicio; el enlace abre un formulario para crear una contraseña nueva sin conocer la anterior.
 - Modo de simulación local con un botón claramente marcado; usa datos ficticios, cambia las fechas de temporada según el año y no consulta ni escribe datos reales de Supabase.
 - Resumen financiero sin alta de contactos, movimientos por mes, pendientes de cobro, préstamos activos y contactos. Los formularios de altas solo aparecen al pulsar Agregar.
@@ -31,7 +31,7 @@ npm run build
 npx http-server dist -p 4173
 ```
 
-Abre `http://localhost:4173`. Para usar el modo sin conexión, abre la app una vez con internet, inicia sesión y deja que carguen los datos.
+Abre `http://localhost:4173`. Para usar el modo sin conexión, abre la app con internet, inicia sesión y deja que carguen los datos. Si cierras o recargas la página, tendrás que iniciar sesión otra vez; necesitas conexión para volver a entrar después de una apertura nueva. Mientras mantengas la app abierta, puede encolar los movimientos admitidos si se pierde la señal.
 
 ## Publicación en GitHub Pages
 
